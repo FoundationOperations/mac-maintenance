@@ -134,7 +134,7 @@ acquire_lock() {
   local lock_parent
   mm_safe_absolute_path "$LOCK_DIR" || mm_die_usage 'lock directory must be an absolute path without dot segments'
   lock_parent=$(dirname "$LOCK_DIR")
-  [ -d "$lock_parent" ] && [ ! -L "$lock_parent" ] || mm_die_usage 'lock directory parent must be an existing non-symlink directory'
+  if [ ! -d "$lock_parent" ] || [ -L "$lock_parent" ]; then mm_die_usage 'lock directory parent must be an existing non-symlink directory'; fi
   if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
     printf '%s\n' 'mac-maintenance: another process holds the run lock' >&2
     exit 75
@@ -185,17 +185,17 @@ run_layer() {
     printf 'mac-maintenance: unsafe provider runtime parent: %s\n' "$runtime_parent" >&2
     return 1
   }
-  [ -d "$runtime_parent" ] && [ ! -L "$runtime_parent" ] || {
+  if [ ! -d "$runtime_parent" ] || [ -L "$runtime_parent" ]; then
     printf 'mac-maintenance: provider runtime parent is not a safe directory: %s\n' "$runtime_parent" >&2
     return 1
-  }
+  fi
   runtime_dir=$(mktemp -d "$runtime_parent/mac-maintenance.runtime.XXXXXX") || return 1
   ACTIVE_RUNTIME_DIR=$runtime_dir
   ACTIVE_RUNTIME_PARENT=$runtime_parent
-  [ -d "$runtime_dir" ] && [ ! -L "$runtime_dir" ] || {
+  if [ ! -d "$runtime_dir" ] || [ -L "$runtime_dir" ]; then
     cleanup_active_runtime
     return 1
-  }
+  fi
   ACTIVE_RUNTIME_IDENTITY=$(directory_identity "$runtime_dir") || {
     cleanup_active_runtime
     return 1

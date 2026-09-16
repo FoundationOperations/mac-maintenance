@@ -45,7 +45,7 @@ DESTINATION_PLIST="$LAUNCH_AGENTS/com.foundationoperations.mac-maintenance.weekl
 MANIFEST="$PREFIX/share/mac-maintenance/install-manifest.tsv"
 LAYER_INSTALL_PATHS=''
 while IFS="$(printf '\t')" read -r layer_name config_key layer_script; do
-  [ -n "$layer_name" ] && [ -n "$config_key" ] && [ -n "$layer_script" ] || continue
+  if [ -z "$layer_name" ] || [ -z "$config_key" ] || [ -z "$layer_script" ]; then continue; fi
   LAYER_INSTALL_PATHS="$LAYER_INSTALL_PATHS
 $PREFIX/share/mac-maintenance/lib/mac-maintenance.d/$layer_script"
 done < "$SOURCE_LAYER_CATALOG"
@@ -70,7 +70,7 @@ while IFS= read -r DESTINATION; do
     printf 'install.sh: unsafe symlinked path: %s\n' "$DESTINATION" >&2
     exit 1
   }
-  [ ! -e "$DESTINATION" ] && [ ! -L "$DESTINATION" ] || mm_die_usage "refusing to overwrite existing path: $DESTINATION"
+  if [ -e "$DESTINATION" ] || [ -L "$DESTINATION" ]; then mm_die_usage "refusing to overwrite existing path: $DESTINATION"; fi
 done <<EOF_INSTALL_PATHS
 $INSTALL_PATHS
 EOF_INSTALL_PATHS
@@ -399,7 +399,7 @@ install_file "$SOURCE_ROOT/bin/mac-maintenance" "$PREFIX/bin/mac-maintenance" 07
 install_file "$SOURCE_ROOT/lib/common.sh" "$PREFIX/share/mac-maintenance/lib/common.sh" 0644 || { rollback_install; exit 1; }
 install_file "$SOURCE_LAYER_CATALOG" "$PREFIX/share/mac-maintenance/lib/layers.tsv" 0644 || { rollback_install; exit 1; }
 while IFS="$(printf '\t')" read -r LAYER_NAME CONFIG_KEY LAYER_BASENAME; do
-  [ -n "$LAYER_NAME" ] && [ -n "$CONFIG_KEY" ] && [ -n "$LAYER_BASENAME" ] || continue
+  if [ -z "$LAYER_NAME" ] || [ -z "$CONFIG_KEY" ] || [ -z "$LAYER_BASENAME" ]; then continue; fi
   install_file "$SOURCE_ROOT/lib/mac-maintenance.d/$LAYER_BASENAME" "$PREFIX/share/mac-maintenance/lib/mac-maintenance.d/$LAYER_BASENAME" 0755 || { rollback_install; exit 1; }
 done < "$SOURCE_LAYER_CATALOG"
 install_file "$SOURCE_ROOT/config/example.conf" "$PREFIX/share/mac-maintenance/config/example.conf" 0644 || { rollback_install; exit 1; }
