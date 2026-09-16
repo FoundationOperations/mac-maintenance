@@ -107,7 +107,9 @@ terminate_after_lock_cleanup() {
 }
 
 directory_identity() {
-  stat -f '%d:%i' "$1" 2>/dev/null || stat -c '%d:%i' "$1" 2>/dev/null
+  # GNU stat accepts BSD's -f flag with different filesystem-stat semantics,
+  # so exit-status fallback cannot safely distinguish the two implementations.
+  mm_directory_identity "$1"
 }
 
 cleanup_active_runtime() {

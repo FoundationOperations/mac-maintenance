@@ -70,6 +70,37 @@ case_preview_never_apply() {
   fi
 }
 
+case_preview_ignores_gnu_stat_f_semantics() {
+  write_formula_config
+  mock_brew_for_jq
+  mock_command stat <<'MOCK'
+#!/bin/bash
+case "${1:-}" in
+  -f)
+    # GNU stat accepts -f, but it reports filesystem statistics rather than the
+    # BSD file identity expected by macOS. Make that value drift as writes do.
+    count_file=$MAC_MAINTENANCE_TEST_CALLS.stat-count
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    printf '%s\n' "$count:gnu-filesystem-stat"
+    ;;
+  -c) printf '%s\n' 'stable-linux-file-identity' ;;
+  *) exit 97 ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer homebrew-formulae
+  assert_eq "$CAPTURED_STATUS" 0 'preview does not mistake GNU stat -f output for file identity'
+  assert_stdout_json 'GNU stat compatibility preview emits JSON'
+  assert_not_exists "$MAC_MAINTENANCE_LOCK_DIR" 'GNU stat compatibility preview releases its lock'
+  if find "$TEST_TMP" -maxdepth 1 -name 'mac-maintenance.runtime.*' -print | grep -q .; then
+    fail 'GNU stat compatibility preview removes its runtime directory'
+  else
+    pass 'GNU stat compatibility preview removes its runtime directory'
+  fi
+}
+
 case_preview_contains_provider_state() {
   printf '%s\n' 'NPM_GLOBALS=prettier' > "$TEST_CONFIG"
   mock_command npm <<'MOCK'
@@ -1600,6 +1631,7 @@ case_public_ci_isolated() {
 run_case 'default preview safety' case_no_args_preview
 run_case 'preview lock-path safety' case_preview_missing_lock_parent
 run_case 'explicit preview safety' case_preview_never_apply
+run_case 'GNU stat compatibility' case_preview_ignores_gnu_stat_f_semantics
 run_case 'provider preview state containment' case_preview_contains_provider_state
 run_case 'trailing-slash TMPDIR preview' case_preview_accepts_trailing_slash_tmpdir
 run_case 'apply confirmation contract' case_apply_confirmation
