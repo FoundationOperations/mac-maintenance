@@ -1,0 +1,686 @@
+#!/bin/bash
+# Public, preview-first macOS package maintenance orchestrator. Bash 3.2 compatible.
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -d "$SCRIPT_DIR/../lib/mac-maintenance.d" ]; then
+  TOOL_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+  INSTALL_PREFIX=$(cd "$SCRIPT_DIR/.." && pwd)
+elif [ -d "$SCRIPT_DIR/../share/mac-maintenance/lib/mac-maintenance.d" ]; then
+  INSTALL_PREFIX=$(cd "$SCRIPT_DIR/.." && pwd)
+  TOOL_ROOT="$INSTALL_PREFIX/share/mac-maintenance"
+else
+  printf '%s\n' 'mac-maintenance: cannot locate installed layers' >&2
+  exit 64
+fi
+
+# shellcheck source=lib/common.sh
+. "$TOOL_ROOT/lib/common.sh"
+
+STATE_DIR=${MAC_MAINTENANCE_STATE_DIR:-$HOME/Library/Application Support/mac-maintenance}
+SELECTED_PREFIX=${MAC_MAINTENANCE_INSTALL_PREFIX:-$INSTALL_PREFIX}
+LAUNCH_AGENTS_DIR=${MAC_MAINTENANCE_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}
+CONFIG_EXPLICIT=0
+if [ -n "${MAC_MAINTENANCE_CONFIG:-}" ]; then
+  CONFIG_FILE=$MAC_MAINTENANCE_CONFIG
+  [ -f "$CONFIG_FILE" ] && CONFIG_EXPLICIT=1
+elif [ -f "$SELECTED_PREFIX/etc/mac-maintenance.conf" ]; then
+  CONFIG_FILE="$SELECTED_PREFIX/etc/mac-maintenance.conf"
+  CONFIG_EXPLICIT=1
+else
+  CONFIG_FILE="$TOOL_ROOT/config/example.conf"
+fi
+LOCK_DIR=${MAC_MAINTENANCE_LOCK_DIR:-${TMPDIR:-/tmp}/mac-maintenance.$(id -u).lock}
+LOCK_HELD=0
+LOCK_IDENTITY=''
+ACTIVE_LAYER_PID=''
+ACTIVE_RUNTIME_DIR=''
+ACTIVE_RUNTIME_PARENT=''
+ACTIVE_RUNTIME_IDENTITY=''
+LAYER_RESULT=''
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  mac-maintenance preview [--layer NAME]
+  mac-maintenance apply --layer NAME --confirm
+  mac-maintenance install-schedule [--preview|--confirm]
+  mac-maintenance uninstall [--preview|--confirm]
+USAGE
+  exit 64
+}
+
+layer_file() {
+  local layer_script
+  mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" || return 1
+  layer_script=$(awk -F "$(printf '\t')" -v wanted="$1" '$1 == wanted { print $3; found=1; exit } END { if (!found) exit 1 }' "$MM_LAYER_CATALOG") || return 1
+  printf '%s/%s\n' "$TOOL_ROOT/lib/mac-maintenance.d" "$layer_script"
+}
+
+all_layers() {
+  mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" || return 1
+  cut -f1 "$MM_LAYER_CATALOG"
+}
+
+validate_layer() {
+  layer_file "$1" >/dev/null || mm_die_usage "unknown layer \"$1\""
+}
+
+release_lock() {
+  local current_identity=''
+  if [ "$LOCK_HELD" = 1 ]; then
+    current_identity=$(directory_identity "$LOCK_DIR" 2>/dev/null || true)
+    if [ -n "$LOCK_IDENTITY" ] && [ "$current_identity" = "$LOCK_IDENTITY" ] && [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+      rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
+    LOCK_HELD=0
+  fi
+}
+
+terminate_after_lock_cleanup() {
+  local signal_status=$1
+  local process_group
+  local group_wait=0
+  trap - HUP INT TERM
+  if [ -n "$ACTIVE_LAYER_PID" ]; then
+    process_group=$ACTIVE_LAYER_PID
+    kill -TERM -- "-$process_group" 2>/dev/null || kill -TERM "$ACTIVE_LAYER_PID" 2>/dev/null || true
+    sleep 0.1
+    # The group leader can exit while a provider descendant ignores TERM.
+    # Always reap the recorded process group before releasing the run lock.
+    kill -KILL -- "-$process_group" 2>/dev/null || kill -KILL "$ACTIVE_LAYER_PID" 2>/dev/null || true
+    wait "$ACTIVE_LAYER_PID" 2>/dev/null || true
+    while kill -0 -- "-$process_group" 2>/dev/null && [ "$group_wait" -lt 100 ]; do
+      sleep 0.01
+      group_wait=$((group_wait + 1))
+    done
+    if kill -0 -- "-$process_group" 2>/dev/null; then
+      printf 'mac-maintenance: provider process group %s did not terminate; retaining lock and runtime state\n' "$process_group" >&2
+      trap - EXIT
+      exit 1
+    fi
+    ACTIVE_LAYER_PID=''
+  fi
+  cleanup_active_runtime || true
+  release_lock
+  exit "$signal_status"
+}
+
+directory_identity() {
+  stat -f '%d:%i' "$1" 2>/dev/null || stat -c '%d:%i' "$1" 2>/dev/null
+}
+
+cleanup_active_runtime() {
+  local current_identity=''
+  [ -n "$ACTIVE_RUNTIME_DIR" ] || return 0
+  if [ -n "$ACTIVE_RUNTIME_IDENTITY" ]; then
+    current_identity=$(directory_identity "$ACTIVE_RUNTIME_DIR" 2>/dev/null || true)
+    if [ "$current_identity" != "$ACTIVE_RUNTIME_IDENTITY" ] || [ -L "$ACTIVE_RUNTIME_DIR" ]; then
+      printf '%s\n' 'mac-maintenance: provider runtime directory changed unexpectedly' >&2
+      return 1
+    fi
+  elif [ -n "$ACTIVE_LAYER_PID" ]; then
+    return 1
+  fi
+  mm_remove_runtime_dir "$ACTIVE_RUNTIME_DIR" "$ACTIVE_RUNTIME_PARENT" || return 1
+  ACTIVE_RUNTIME_DIR=''
+  ACTIVE_RUNTIME_PARENT=''
+  ACTIVE_RUNTIME_IDENTITY=''
+}
+
+acquire_lock() {
+  local lock_parent
+  mm_safe_absolute_path "$LOCK_DIR" || mm_die_usage 'lock directory must be an absolute path without dot segments'
+  lock_parent=$(dirname "$LOCK_DIR")
+  [ -d "$lock_parent" ] && [ ! -L "$lock_parent" ] || mm_die_usage 'lock directory parent must be an existing non-symlink directory'
+  if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+    printf '%s\n' 'mac-maintenance: another process holds the run lock' >&2
+    exit 75
+  fi
+  mkdir "$LOCK_DIR" 2>/dev/null || {
+    printf '%s\n' 'mac-maintenance: another process holds the run lock' >&2
+    exit 75
+  }
+  if [ ! -d "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+    printf '%s\n' 'mac-maintenance: could not establish run lock' >&2
+    exit 1
+  fi
+  LOCK_IDENTITY=$(directory_identity "$LOCK_DIR") || {
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    printf '%s\n' 'mac-maintenance: could not identify run lock' >&2
+    exit 1
+  }
+  LOCK_HELD=1
+  trap release_lock EXIT
+  trap 'terminate_after_lock_cleanup 129' HUP
+  trap 'terminate_after_lock_cleanup 130' INT
+  trap 'terminate_after_lock_cleanup 143' TERM
+}
+
+run_layer() {
+  local layer=$1
+  local mode=$2
+  local file
+  local runtime_parent
+  local runtime_dir
+  local output_file
+  local layer_status
+  local monitor_was_enabled=0
+  if [ -n "${TMPDIR+x}" ]; then
+    runtime_parent=$TMPDIR
+  else
+    runtime_parent=/tmp
+  fi
+  file=$(layer_file "$layer") || return 64
+  [ -x "$file" ] || {
+    printf 'mac-maintenance: layer is not executable: %s\n' "$file" >&2
+    return 1
+  }
+  while [ "$runtime_parent" != / ] && [ "${runtime_parent%/}" != "$runtime_parent" ]; do
+    runtime_parent=${runtime_parent%/}
+  done
+  mm_safe_absolute_path "$runtime_parent" || {
+    printf 'mac-maintenance: unsafe provider runtime parent: %s\n' "$runtime_parent" >&2
+    return 1
+  }
+  [ -d "$runtime_parent" ] && [ ! -L "$runtime_parent" ] || {
+    printf 'mac-maintenance: provider runtime parent is not a safe directory: %s\n' "$runtime_parent" >&2
+    return 1
+  }
+  runtime_dir=$(mktemp -d "$runtime_parent/mac-maintenance.runtime.XXXXXX") || return 1
+  ACTIVE_RUNTIME_DIR=$runtime_dir
+  ACTIVE_RUNTIME_PARENT=$runtime_parent
+  [ -d "$runtime_dir" ] && [ ! -L "$runtime_dir" ] || {
+    cleanup_active_runtime
+    return 1
+  }
+  ACTIVE_RUNTIME_IDENTITY=$(directory_identity "$runtime_dir") || {
+    cleanup_active_runtime
+    return 1
+  }
+  mkdir "$runtime_dir/provider-tmp" "$runtime_dir/node-compile-cache" "$runtime_dir/npm-cache" "$runtime_dir/homebrew-cache" "$runtime_dir/homebrew-logs" "$runtime_dir/uv-cache" "$runtime_dir/xdg-cache" "$runtime_dir/xdg-config" "$runtime_dir/xdg-state" "$runtime_dir/curl-home" || {
+    cleanup_active_runtime
+    return 1
+  }
+  output_file=$(mm_secure_temp_file "$runtime_dir" layer-output) || {
+    cleanup_active_runtime
+    return 1
+  }
+  case $- in *m*) monitor_was_enabled=1 ;; esac
+  set -m
+  MAC_MAINTENANCE_CONFIG=$CONFIG_FILE \
+  TMPDIR="$runtime_dir/provider-tmp" \
+  NODE_COMPILE_CACHE="$runtime_dir/node-compile-cache" \
+  NPM_CONFIG_CACHE="$runtime_dir/npm-cache" \
+  npm_config_cache="$runtime_dir/npm-cache" \
+  NPM_CONFIG_UPDATE_NOTIFIER=false \
+  NO_UPDATE_NOTIFIER=1 \
+  HOMEBREW_CACHE="$runtime_dir/homebrew-cache" \
+  HOMEBREW_LOGS="$runtime_dir/homebrew-logs" \
+  HOMEBREW_NO_AUTO_UPDATE=1 \
+  HOMEBREW_NO_ANALYTICS=1 \
+  HOMEBREW_NO_INSTALL_CLEANUP=1 \
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+  UV_CACHE_DIR="$runtime_dir/uv-cache" \
+  XDG_CACHE_HOME="$runtime_dir/xdg-cache" \
+  XDG_CONFIG_HOME="$runtime_dir/xdg-config" \
+  XDG_STATE_HOME="$runtime_dir/xdg-state" \
+  CURL_HOME="$runtime_dir/curl-home" \
+  "$file" "$mode" > "$output_file" &
+  ACTIVE_LAYER_PID=$!
+  [ "$monitor_was_enabled" = 1 ] || set +m
+  if wait "$ACTIVE_LAYER_PID"; then
+    layer_status=0
+  else
+    layer_status=$?
+  fi
+  ACTIVE_LAYER_PID=''
+  LAYER_RESULT=$(cat "$output_file") || layer_status=1
+  cleanup_active_runtime || return 1
+  return "$layer_status"
+}
+
+preview_layers() {
+  local selected_layer=${1:-}
+  local layer_result
+  local all_results=''
+  local layer_list
+  if [ -n "$selected_layer" ]; then
+    run_layer "$selected_layer" preview || return
+    layer_result=$LAYER_RESULT
+    printf '%s\n' "$layer_result" | jq -e .
+    return
+  fi
+  layer_list=$(all_layers) || {
+    printf 'mac-maintenance: layer catalog is missing or unreadable: %s\n' "$MM_LAYER_CATALOG" >&2
+    return 1
+  }
+  [ -n "$layer_list" ] || {
+    printf 'mac-maintenance: layer catalog is empty: %s\n' "$MM_LAYER_CATALOG" >&2
+    return 1
+  }
+  for selected_layer in $layer_list; do
+    run_layer "$selected_layer" preview || return
+    layer_result=$LAYER_RESULT
+    if [ -n "$all_results" ]; then
+      all_results="$all_results
+$layer_result"
+    else
+      all_results=$layer_result
+    fi
+  done
+  printf '%s\n' "$all_results" | jq -s .
+}
+
+write_apply_result() {
+  local layer=$1
+  local result=$2
+  local destination="$STATE_DIR/results/$layer.json"
+  printf '%s\n' "$result" | mm_atomic_write "$destination" "$STATE_DIR" || {
+    printf 'mac-maintenance: could not atomically write %s\n' "$destination" >&2
+    return 1
+  }
+}
+
+validate_apply_result_path() {
+  local destination="$STATE_DIR/results/$1.json"
+  mm_safe_absolute_path "$STATE_DIR" || mm_die_usage 'state directory must be an absolute path without dot segments'
+  mm_ensure_directory_below_root "$STATE_DIR" "$STATE_DIR/results" || mm_die_usage 'state directory contains an unsafe symlink or non-directory component'
+  mm_path_below_root_has_no_symlinks "$STATE_DIR" "$destination" || mm_die_usage 'result path contains an unsafe symlinked component'
+  if [ -e "$destination" ] && [ ! -f "$destination" ]; then
+    mm_die_usage 'result destination must be a regular file'
+  fi
+}
+
+schedule_destination() {
+  printf '%s/com.foundationoperations.mac-maintenance.weekly.plist\n' "$LAUNCH_AGENTS_DIR"
+}
+
+validate_schedule_paths() {
+  mm_safe_absolute_path "$SELECTED_PREFIX" || mm_die_usage 'install prefix must be an absolute path without dot segments'
+  mm_safe_absolute_path "$LAUNCH_AGENTS_DIR" || mm_die_usage 'LaunchAgents destination must be an absolute path without dot segments'
+  case "$LAUNCH_AGENTS_DIR" in
+    "$HOME"/*/LaunchAgents) ;;
+    *) mm_die_usage 'LaunchAgents destination must be a user directory named LaunchAgents' ;;
+  esac
+  mm_path_below_root_has_no_symlinks "$SELECTED_PREFIX" "$SELECTED_PREFIX" || mm_die_usage 'install prefix is a symlink or non-directory'
+  mm_path_below_root_has_no_symlinks "$LAUNCH_AGENTS_DIR" "$LAUNCH_AGENTS_DIR" || mm_die_usage 'LaunchAgents destination is a symlink or non-directory'
+}
+
+record_manifest_path() (
+  local path_to_record=$1
+  local guard_directory=${2:-}
+  local guard_identity=${3:-}
+  local manifest
+  local manifest_name
+  local manifest_parent
+  local manifest_parent_identity
+  local original_directory
+  local original_manifest
+  local temporary
+  local temporary_name
+  local restore_temporary
+  local restore_name
+  manifest=$(manifest_file)
+  manifest_name=${manifest##*/}
+  manifest_parent=${manifest%/*}
+  if awk -F "$(printf '\t')" -v wanted="$path_to_record" '$1 == "path" && $2 == wanted { found=1 } END { exit !found }' "$manifest"; then
+    return 0
+  fi
+  mm_path_below_root_has_no_symlinks "$SELECTED_PREFIX" "$manifest" || return 1
+  manifest_parent_identity=$(mm_directory_identity "$manifest_parent") || return 1
+  original_manifest=$(cat "$manifest") || return 1
+  original_directory=$(pwd -P) || return 1
+  cd -P "$manifest_parent" || return 1
+  [ "$(mm_directory_identity .)" = "$manifest_parent_identity" ] || { cd "$original_directory" || return 1; return 1; }
+  temporary=$(mm_secure_temp_file . "$manifest_name") || { cd "$original_directory" || return 1; return 1; }
+  temporary_name=${temporary#./}
+  awk -F "$(printf '\t')" -v manifest="$manifest" -v new_path="$path_to_record" '
+    $1 == "path" && $2 == manifest && !inserted {
+      printf "path\t%s\n", new_path
+      inserted=1
+    }
+    { print }
+    END { if (!inserted) exit 1 }
+  ' "$manifest_name" > "$temporary_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  chmod 0644 "$temporary_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  if [ -n "$guard_directory" ] && [ "$(mm_directory_identity "$guard_directory")" != "$guard_identity" ]; then
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  fi
+  mm_replace_file "$temporary_name" "$manifest_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  if { [ "$(mm_directory_identity .)" != "$manifest_parent_identity" ] || [ "$(mm_directory_identity "$manifest_parent")" != "$manifest_parent_identity" ]; } || { [ -n "$guard_directory" ] && [ "$(mm_directory_identity "$guard_directory")" != "$guard_identity" ]; }; then
+    restore_temporary=$(mm_secure_temp_file . "$manifest_name") || { cd "$original_directory" || return 1; return 1; }
+    restore_name=${restore_temporary#./}
+    printf '%s\n' "$original_manifest" > "$restore_name" || { rm -f -- "$restore_name"; cd "$original_directory" || return 1; return 1; }
+    chmod 0644 "$restore_name" || { rm -f -- "$restore_name"; cd "$original_directory" || return 1; return 1; }
+    mm_replace_file "$restore_name" "$manifest_name" || { rm -f -- "$restore_name"; cd "$original_directory" || return 1; return 1; }
+    cd "$original_directory" || return 1
+    return 1
+  fi
+  cd "$original_directory" || return 1
+)
+
+install_schedule() {
+  local confirmed=$1
+  local destination
+  local destination_name
+  local template="$TOOL_ROOT/launchd/com.foundationoperations.mac-maintenance.weekly.plist"
+  local temporary
+  local temporary_name
+  local manifest
+  local parent_identity
+  local original_directory
+  validate_schedule_paths
+  destination=$(schedule_destination)
+  destination_name=${destination##*/}
+  if [ "$confirmed" != 1 ]; then
+    printf 'would install schedule: %s\n' "$destination"
+    return 0
+  fi
+  [ ! -e "$destination" ] || mm_die_usage "refusing to overwrite existing schedule: $destination"
+  [ -f "$template" ] || {
+    printf 'mac-maintenance: bundled plist missing: %s\n' "$template" >&2
+    return 1
+  }
+  manifest=$(manifest_file)
+  [ -f "$manifest" ] || mm_die_usage "install manifest not found: $manifest"
+  validate_manifest "$manifest"
+  mm_ensure_directory_below_root "$LAUNCH_AGENTS_DIR" "$LAUNCH_AGENTS_DIR" || mm_die_usage 'LaunchAgents destination is a symlink or non-directory'
+  mm_path_below_root_has_no_symlinks "$LAUNCH_AGENTS_DIR" "$destination" || mm_die_usage 'schedule path contains an unsafe symlinked component'
+  parent_identity=$(mm_directory_identity "$LAUNCH_AGENTS_DIR") || return 1
+  original_directory=$(pwd -P) || return 1
+  cd -P "$LAUNCH_AGENTS_DIR" || return 1
+  [ "$(mm_directory_identity .)" = "$parent_identity" ] || { cd "$original_directory" || return 1; return 1; }
+  temporary=$(mm_secure_temp_file . "$destination_name") || { cd "$original_directory" || return 1; return 1; }
+  temporary_name=${temporary#./}
+  sed "s|__MAC_MAINTENANCE_BIN__|$SELECTED_PREFIX/bin/mac-maintenance|g" "$template" > "$temporary_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$temporary_name" >/dev/null || {
+      rm -f -- "$temporary_name"
+      cd "$original_directory" || return 1
+      return 1
+    }
+  fi
+  chmod 0644 "$temporary_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  [ "$(mm_directory_identity .)" = "$parent_identity" ] || { rm -f -- "$temporary_name"; cd "$original_directory" || return 1; return 1; }
+  mm_publish_new_file "$temporary_name" "$destination_name" || {
+    rm -f -- "$temporary_name"
+    cd "$original_directory" || return 1
+    return 1
+  }
+  if [ "$(mm_directory_identity .)" != "$parent_identity" ] || [ "$(mm_directory_identity "$LAUNCH_AGENTS_DIR")" != "$parent_identity" ]; then
+    rm -f -- "$destination_name"
+    cd "$original_directory" || return 1
+    return 1
+  fi
+  if ! record_manifest_path "$destination" "$LAUNCH_AGENTS_DIR" "$parent_identity"; then
+    rm -f -- "$destination_name" || printf 'mac-maintenance: could not roll back schedule %s\n' "$destination" >&2
+    cd "$original_directory" || return 1
+    return 1
+  fi
+  if [ "$(mm_directory_identity .)" != "$parent_identity" ] || [ "$(mm_directory_identity "$LAUNCH_AGENTS_DIR")" != "$parent_identity" ]; then
+    rm -f -- "$destination_name"
+    cd "$original_directory" || return 1
+    printf 'mac-maintenance: schedule parent changed after manifest publication: %s\n' "$LAUNCH_AGENTS_DIR" >&2
+    return 1
+  fi
+  cd "$original_directory" || return 1
+  printf 'installed schedule: %s\n' "$destination"
+}
+
+manifest_file() {
+  printf '%s/share/mac-maintenance/install-manifest.tsv\n' "$SELECTED_PREFIX"
+}
+
+validate_removal_target() {
+  local record_path=$1
+  local expected_launch_agent
+  expected_launch_agent=$(schedule_destination)
+  mm_safe_absolute_path "$record_path" || mm_die_usage 'manifest contains an unsafe path'
+  case $record_path in
+    "$SELECTED_PREFIX"/*)
+      mm_path_below_root_has_no_symlinks "$SELECTED_PREFIX" "$record_path" || mm_die_usage 'manifest path has a symlinked prefix component'
+      ;;
+    "$expected_launch_agent")
+      mm_path_below_root_has_no_symlinks "$LAUNCH_AGENTS_DIR" "$record_path" || mm_die_usage 'manifest path has a symlinked LaunchAgents component'
+      ;;
+    *) mm_die_usage "manifest path escapes approved boundaries: $record_path" ;;
+  esac
+  [ ! -L "$record_path" ] || mm_die_usage "refusing to remove symlinked manifest path: $record_path"
+  [ ! -e "$record_path" ] || [ -f "$record_path" ] || mm_die_usage "refusing to remove non-file manifest path: $record_path"
+}
+
+REMOVAL_IDENTITIES=''
+record_validated_removal() {
+  local record_path=$1
+  local parent=${record_path%/*}
+  local identity_before=''
+  local identity_after=''
+  local tab
+  tab=$(printf '\t')
+  if [ -e "$record_path" ] || [ -L "$record_path" ]; then
+    identity_before=$(mm_directory_identity "$parent") || mm_die_usage "could not identify manifest parent: $parent"
+  fi
+  validate_removal_target "$record_path"
+  if [ -e "$record_path" ] || [ -L "$record_path" ]; then
+    identity_after=$(mm_directory_identity "$parent") || mm_die_usage "could not re-identify manifest parent: $parent"
+  fi
+  [ "$identity_before" = "$identity_after" ] || mm_die_usage "manifest target changed during validation: $record_path"
+  [ -n "$identity_after" ] || identity_after=missing
+  if [ -n "$REMOVAL_IDENTITIES" ]; then
+    REMOVAL_IDENTITIES="$REMOVAL_IDENTITIES
+$record_path$tab$identity_after"
+  else
+    REMOVAL_IDENTITIES="$record_path$tab$identity_after"
+  fi
+}
+
+validated_removal_identity() {
+  local wanted=$1
+  local record_path
+  local inode_or_missing
+  local physical
+  while IFS="$(printf '\t')" read -r record_path inode_or_missing physical; do
+    if [ "$record_path" = "$wanted" ]; then
+      if [ "$inode_or_missing" = missing ]; then
+        printf '%s\n' missing
+      else
+        printf '%s\t%s\n' "$inode_or_missing" "$physical"
+      fi
+      return 0
+    fi
+  done <<EOF_REMOVAL_IDENTITIES
+$REMOVAL_IDENTITIES
+EOF_REMOVAL_IDENTITIES
+  return 1
+}
+
+remove_validated_manifest_target() {
+  local record_path=$1
+  local parent_identity
+  parent_identity=$(validated_removal_identity "$record_path") || return 1
+  validate_removal_target "$record_path"
+  if [ "$parent_identity" = missing ]; then
+    [ ! -e "$record_path" ] && [ ! -L "$record_path" ]
+    return
+  fi
+  mm_remove_file_from_validated_parent "$record_path" "$parent_identity"
+}
+
+validate_manifest() {
+  local manifest=$1
+  local record_type
+  local record_path
+  local recorded_prefix=''
+  local recorded_launch_agent=''
+  local recorded_manifest=0
+  local expected_launch_agent
+  REMOVAL_IDENTITIES=''
+  expected_launch_agent=$(schedule_destination)
+  [ -f "$manifest" ] || mm_die_usage "install manifest not found: $manifest"
+  # Comparisons against the manifest path do not write the file being read.
+  # shellcheck disable=SC2094
+  while IFS="$(printf '\t')" read -r record_type record_path; do
+    [ -n "$record_type" ] || continue
+    [ "$recorded_manifest" -eq 0 ] || mm_die_usage 'manifest self-record must be the final record'
+    case $record_type in
+      prefix)
+        recorded_prefix=$record_path
+        [ "$record_path" = "$SELECTED_PREFIX" ] || mm_die_usage 'manifest prefix does not match selected prefix'
+        ;;
+      launch_agent)
+        recorded_launch_agent=$record_path
+        [ "$record_path" = "$expected_launch_agent" ] || mm_die_usage 'manifest LaunchAgent does not match selected destination'
+        ;;
+      path)
+        record_validated_removal "$record_path"
+        if [ "$record_path" = "$manifest" ]; then
+          recorded_manifest=$((recorded_manifest + 1))
+        fi
+        ;;
+      *) mm_die_usage "manifest contains unknown record type: $record_type" ;;
+    esac
+  done < "$manifest"
+  [ "$recorded_prefix" = "$SELECTED_PREFIX" ] || mm_die_usage 'manifest has no matching prefix record'
+  [ "$recorded_launch_agent" = "$expected_launch_agent" ] || mm_die_usage 'manifest has no matching LaunchAgent record'
+  [ "$recorded_manifest" -eq 1 ] || mm_die_usage 'manifest must record itself exactly once'
+}
+
+uninstall_from_manifest() {
+  local confirmed=$1
+  local manifest
+  local record_type
+  local record_path
+  manifest=$(manifest_file)
+  validate_schedule_paths
+  validate_manifest "$manifest"
+  # The manifest is removed only after this input loop has completed.
+  # shellcheck disable=SC2094
+  while IFS="$(printf '\t')" read -r record_type record_path; do
+    [ "$record_type" = path ] || continue
+    [ "$record_path" != "$manifest" ] || continue
+    if [ "$confirmed" = 1 ]; then
+      if remove_validated_manifest_target "$record_path"; then
+        printf 'removed: %s\n' "$record_path"
+      else
+        printf 'mac-maintenance: could not remove %s\n' "$record_path" >&2
+        return 1
+      fi
+    else
+      printf 'would remove: %s\n' "$record_path"
+    fi
+  done < "$manifest"
+  if [ "$confirmed" = 1 ]; then
+    if remove_validated_manifest_target "$manifest"; then
+      printf 'removed: %s\n' "$manifest"
+    else
+      printf 'mac-maintenance: could not remove %s\n' "$manifest" >&2
+      return 1
+    fi
+  else
+    printf 'would remove: %s\n' "$manifest"
+  fi
+}
+
+COMMAND=${1:-preview}
+[ $# -gt 0 ] && shift
+
+case $COMMAND in
+  preview)
+    PREVIEW_LAYER=''
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --layer)
+          [ $# -ge 2 ] || usage
+          [ -z "$PREVIEW_LAYER" ] || usage
+          PREVIEW_LAYER=$2
+          shift 2
+          ;;
+        *) usage ;;
+      esac
+    done
+    [ -z "$PREVIEW_LAYER" ] || validate_layer "$PREVIEW_LAYER"
+    acquire_lock
+    preview_layers "$PREVIEW_LAYER"
+    ;;
+  apply)
+    APPLY_LAYER=''
+    APPLY_CONFIRMED=0
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --layer)
+          [ $# -ge 2 ] || usage
+          [ -z "$APPLY_LAYER" ] || usage
+          APPLY_LAYER=$2
+          shift 2
+          ;;
+        --confirm)
+          [ "$APPLY_CONFIRMED" = 0 ] || usage
+          APPLY_CONFIRMED=1
+          shift
+          ;;
+        *) usage ;;
+      esac
+    done
+    [ -n "$APPLY_LAYER" ] || usage
+    validate_layer "$APPLY_LAYER"
+    [ "$APPLY_CONFIRMED" = 1 ] || usage
+    [ "$CONFIG_EXPLICIT" = 1 ] || mm_die_usage 'apply requires an explicit existing configuration file'
+    APPLY_TARGETS=$(mm_targets_for_layer "$APPLY_LAYER" "$CONFIG_FILE") || exit $?
+    [ -n "$APPLY_TARGETS" ] || mm_die_usage "no explicit targets configured for $APPLY_LAYER"
+    acquire_lock
+    validate_apply_result_path "$APPLY_LAYER"
+    run_layer "$APPLY_LAYER" apply || exit $?
+    APPLY_RESULT=$LAYER_RESULT
+    printf '%s\n' "$APPLY_RESULT" | jq -e . >/dev/null 2>&1 || {
+      printf '%s\n' 'mac-maintenance: layer returned invalid JSON' >&2
+      exit 1
+    }
+    write_apply_result "$APPLY_LAYER" "$APPLY_RESULT" || exit 1
+    printf '%s\n' "$APPLY_RESULT"
+    [ "$(printf '%s\n' "$APPLY_RESULT" | jq -r '.status')" != error ] || exit 1
+    ;;
+  install-schedule)
+    SCHEDULE_CONFIRMED=0
+    [ $# -le 1 ] || usage
+    case ${1:-} in
+      ''|--preview) ;;
+      --confirm) SCHEDULE_CONFIRMED=1 ;;
+      *) usage ;;
+    esac
+    install_schedule "$SCHEDULE_CONFIRMED"
+    ;;
+  uninstall)
+    UNINSTALL_CONFIRMED=0
+    [ $# -le 1 ] || usage
+    case ${1:-} in
+      ''|--preview) ;;
+      --confirm) UNINSTALL_CONFIRMED=1 ;;
+      *) usage ;;
+    esac
+    uninstall_from_manifest "$UNINSTALL_CONFIRMED"
+    ;;
+  *) usage ;;
+esac

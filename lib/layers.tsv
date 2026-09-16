@@ -1,0 +1,4 @@
+homebrew-formulae	FORMULAE	10-homebrew-formulae.sh
+homebrew-casks	CASKS	20-homebrew-casks.sh
+npm-globals	NPM_GLOBALS	30-npm-globals.sh
+uv-tools	UV_TOOLS	40-uv-tools.sh

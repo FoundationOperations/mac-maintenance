@@ -1,0 +1,13 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.swp
+*~
+
+# Local configuration and runtime state are never publication inputs.
+config/local.conf
+state/
+coverage/
