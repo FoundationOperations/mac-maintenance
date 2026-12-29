@@ -21,6 +21,8 @@ bounded, preview-first model.
   licensing, and security policies.
 - Apply upgrades installed configured packages; it does not install missing
   packages or provide package-version rollback.
+- `report` shows the most recent saved apply per layer. A targeted apply
+  replaces the previous result for that layer. It does not retain a history.
 - The launchd schedule generates a preview but does not deliver notifications
   or retain its output.
 - Empty install directories may remain after uninstall.

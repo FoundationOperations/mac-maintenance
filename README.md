@@ -10,6 +10,13 @@ pass. Only named packages are checked. With no configuration, preview uses
 [example targets](config/example.conf). Applying changes requires your own
 configuration, one layer, and explicit confirmation.
 
+| Goal | Command after installation |
+| --- | --- |
+| Inspect configured names offline | `mac-maintenance config` |
+| See updates and incomplete checks | `mac-maintenance preview --attention --summary` |
+| Check one configured package | `mac-maintenance preview --layer homebrew-formulae --only jq --summary` |
+| Read the latest saved updates offline | `mac-maintenance report` |
+
 ## Start offline
 
 Run these from the checkout with `jq` on your PATH. They work offline.
@@ -75,6 +82,44 @@ $ MAC_MAINTENANCE_CONFIG=./maintenance.conf bin/mac-maintenance preview --layer 
   ]
 }
 ```
+
+## Focus on updates and failed checks
+
+```bash
+mac-maintenance preview --attention --summary
+```
+
+`--attention` displays only `outdated` and `unavailable` items, so a failed
+metadata lookup stays visible. The summary counts every checked item.
+In JSON, layers keep their usual shape and a layer with no matching items
+has an empty `items` array. This filter changes display only. It does not
+reduce provider calls or change `--check` exit codes.
+
+## Update one package
+
+Suppose your own configuration lists `FORMULAE=jq shellcheck`. Check just
+`jq` without editing the file.
+
+```bash
+mac-maintenance preview --layer homebrew-formulae --only jq --summary
+```
+
+To authorize an update for just that target, run the following separately.
+
+```bash
+mac-maintenance apply --layer homebrew-formulae --only jq --confirm
+```
+
+Repeat `--only` for multiple packages in the same layer. For example,
+`--only @scope/tool --only prettier` selects two configured npm globals.
+Selections are exact and case-sensitive. Duplicates, wildcards and names
+outside the chosen layer reject the whole request before any package manager
+runs. Selected packages run in configuration order. Omitting `--only`
+retains the original whole-layer behavior.
+
+Each command reads the configuration and checks versions anew. The preview
+does not reserve a specific version for a later apply. Provider dependency
+changes can still occur when upgrading a selected package.
 
 ## Check from a script
 
@@ -261,8 +306,30 @@ After a successful update command, the npm layer repeats its scoped
 allow a smaller update than PyPI advertises. An unchanged or unverifiable
 result is an error, even if the provider exited successfully.
 
-Successful applies store their latest result at
-`~/Library/Application Support/mac-maintenance/results/<layer>.json` by default.
+## Review the last apply
+
+```bash
+mac-maintenance report
+mac-maintenance report --layer npm-globals --json
+```
+
+The text report shows the last saved result per layer, newest first, with
+its UTC completion time, status and recorded package versions. These are
+historical observations. Use `preview` for a fresh check.
+
+A completed apply, including one reporting package errors, replaces the
+selected layer’s previous result. A targeted apply saves only its selected
+items. Rejected commands and previews do not replace results. The default
+location is `~/Library/Application Support/mac-maintenance/results/<layer>.json`.
+
+`report` reads these files without contacting providers, acquiring the run
+lock or writing state. It works even if the configuration has changed.
+`--json` returns an array in catalog order, including when selecting one
+layer. Layers with no file are omitted. No files means `[]`. Exit 0 means
+the report was read successfully. Inspect each saved `status` for prior
+failures. Corrupt, mismatched or symlinked results fail with exit 1 before
+any report is printed.
+
 Set `MAC_MAINTENANCE_STATE_DIR`, `MAC_MAINTENANCE_CONFIG`,
 `MAC_MAINTENANCE_INSTALL_PREFIX`, or `MAC_MAINTENANCE_LAUNCH_AGENTS_DIR` to
 select different safe paths.
