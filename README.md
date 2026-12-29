@@ -63,7 +63,7 @@ run the command below. This example uses fictional versions from the
 $ MAC_MAINTENANCE_CONFIG=./maintenance.conf bin/mac-maintenance preview --layer homebrew-formulae --summary
 Preview · no changes
 homebrew-formulae
-  outdated  jq  1.7.0 -> 1.7.1
+  outdated  jq  1.7.0 -> 1.7.1 [patch]
 
 1 outdated · 0 current · 0 ahead · 0 not installed · 0 unavailable
 ```
@@ -118,12 +118,46 @@ Repeat `--only` for multiple packages in the same layer. For example,
 `--only @scope/tool --only prettier` selects two configured npm globals.
 Selections are exact and case-sensitive. Duplicates, wildcards and names
 outside the chosen layer reject the whole request before any package manager
-runs. Selected packages run in configuration order. Omitting `--only`
-retains the original whole-layer behavior.
+runs. Selected packages run in configuration order. With no selector, the
+whole layer is in scope.
 
 Each command reads the configuration and checks versions anew. The preview
 does not reserve a specific version for a later apply. Provider dependency
 changes can still occur when upgrading a selected package.
+
+## Skip packages for one run
+
+To check everything configured in a layer except one package, use an exact
+exclusion. Repeat `--exclude` to skip more names.
+
+```bash
+mac-maintenance preview --layer homebrew-formulae --exclude shellcheck --summary
+mac-maintenance apply --layer homebrew-formulae --exclude shellcheck --interactive --confirm
+```
+
+Excluded names are removed before provider queries. Other configured names,
+including new additions, stay in scope. Use `--only` for a fixed list.
+Excluding every target returns an empty preview and blocks apply. Each command
+accepts just one selection method (`--only`, `--exclude` or `--retry-failed`).
+Exclusions leave the configuration and weekly checks unchanged.
+
+## Retry failed updates
+
+```bash
+mac-maintenance preview --layer npm-globals --retry-failed --summary
+mac-maintenance apply --layer npm-globals --retry-failed --interactive --confirm
+```
+
+This selects only items marked `error` in the latest saved apply for that
+layer. Unavailable metadata and missing installations are skipped. The tool
+checks the selected names against your current configuration and fetches
+fresh versions. Apply requires interactive review, even for a single failure.
+No saved failures, duplicate names or a removed target stop the request
+with exit 64. Invalid saved results exit 1.
+
+Cancelling keeps the previous result. A completed retry replaces the latest
+result, even when you chose just one failed package. Find earlier failures
+with `report --history` and select any remaining names with `--only`.
 
 ## Choose updates interactively
 
@@ -131,11 +165,16 @@ Start with your own configuration. This example uses fictional versions.
 
 ```console
 $ mac-maintenance apply --layer homebrew-formulae --interactive --confirm
-  1. jq  1.7.0 -> 1.7.1
-  2. shellcheck  0.10.0 -> 0.11.0
+  1. jq  1.7.0 -> 1.7.1 [patch]
+  2. shellcheck  0.10.0 -> 0.11.0 [minor]
 Select numbers separated by spaces (Enter cancels): 1
 Update jq in homebrew-formulae? Type APPLY to proceed: APPLY
 ```
+
+The preview summary and interactive list label the first changed component
+of increasing three-part numeric versions as major, minor or patch. These
+labels describe the numbers only. Compatibility depends on the publisher.
+Other version formats stay unlabeled. JSON output is unchanged.
 
 Only outdated items appear. Use `--only` to narrow the initial list. Enter
 distinct numbers separated by spaces, then type `APPLY` exactly. Blank input,
