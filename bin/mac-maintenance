@@ -47,8 +47,9 @@ print_usage() {
 Usage:
   mac-maintenance doctor
   mac-maintenance config [--json|--example]
-  mac-maintenance preview [--layer NAME] [--summary] [--check]
-  mac-maintenance apply --layer NAME --confirm
+  mac-maintenance preview [--layer NAME [--only PACKAGE]...] [--attention] [--summary] [--check]
+  mac-maintenance apply --layer NAME [--only PACKAGE]... --confirm
+  mac-maintenance report [--layer NAME] [--json]
   mac-maintenance install-schedule [--preview|--confirm]
   mac-maintenance uninstall [--preview|--confirm]
 USAGE
@@ -60,6 +61,9 @@ show_help() {
 
 With no command, preview all layers as JSON. Preview never installs updates.
   config      Validate and list targets offline. --example prints a starter file.
+  report      Read the latest saved apply result per layer offline.
+  --only      Select one configured name in --layer. Repeat for more names.
+  --attention Show only outdated and unavailable packages in a preview.
   --summary   Show package versions and totals as text instead of JSON.
   --check     Exit 0 for no updates, 2 for outdated, 3 for unavailable metadata
               or unsupported versions (takes precedence). Missing packages are skipped.
@@ -75,6 +79,75 @@ load_config() {
   mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" ||
     { printf '%s\n' 'mac-maintenance: invalid or missing layer catalog' >&2; return 1; }
   CONFIG_PLAN=$(mm_config_plan "$CONFIG_FILE" "$CONFIG_SOURCE") || return $?
+}
+
+# Intersect exact selectors with the validated plan, in configuration order.
+# A single missing or repeated selector rejects the entire request.
+select_packages() {
+  local layer=$1
+  shift
+  [ -n "$layer" ] || mm_die_usage '--only requires --layer'
+  CONFIG_PLAN=$(jq -ce --arg layer "$layer" '
+    $ARGS.positional as $wanted |
+    if ($wanted | unique | length) != ($wanted | length) then
+      "mac-maintenance: duplicate --only package\n" | halt_error(64)
+    else
+      .layers |= map(select(.layer == $layer) |
+        .targets |= map(select(. as $name | $wanted | index($name) != null))) |
+      .total = (.layers[0].targets | length) |
+      if .total != ($wanted | length) then
+        "mac-maintenance: --only requires exact names configured for this layer (see config)\n" | halt_error(64)
+      else . end
+    end
+  ' --args -- "$@" <<< "$CONFIG_PLAN") || return $?
+}
+
+# Only read known result paths. Validate everything before printing any part
+# of the report, and do not consult the current package configuration.
+report_results() {
+  local layer_list=$1 json=$2 layer path record records=''
+  if [ -n "$layer_list" ]; then
+    validate_layer "$layer_list"
+  else
+    layer_list=$(all_layers) || return 1
+  fi
+  for layer in $layer_list; do
+    path="$STATE_DIR/results/$layer.json"
+    if ! mm_path_below_root_has_no_symlinks "$STATE_DIR" "$path"; then
+      printf 'mac-maintenance: unsafe result path for %s\n' "$layer" >&2
+      return 1
+    fi
+    [ -e "$path" ] || continue
+    if [ ! -f "$path" ] || ! record=$(jq -ecs --arg layer "$layer" '
+      def timestamp: type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z");
+      select(length == 1) | .[0] |
+      select(.layer == $layer and .mode == "apply" and .risk == "explicit-confirmation" and
+        (.status == "ok" or .status == "error") and
+        (.started_at | timestamp) and (.finished_at | timestamp) and
+        (.items | type == "array") and all(.items[];
+          (.name | type == "string") and (.installed | type == "string") and
+          (.available | type == "string") and
+          (.status as $s | ["applied", "current", "skipped-not-installed", "unavailable",
+            "ahead", "outdated", "error", "not-installed"] | index($s) != null)))
+    ' < "$path" 2>/dev/null); then
+      printf 'mac-maintenance: invalid saved result for %s\n' "$layer" >&2
+      return 1
+    fi
+    records="$records$record
+"
+  done
+  if [ "$json" = 1 ]; then
+    printf '%s' "$records" | jq -s .
+  elif [ -z "$records" ]; then
+    printf '%s\n' 'No saved apply results.'
+  else
+    printf '%s' "$records" | jq -sr '
+      def display: @json | .[1:-1];
+      "Last apply per layer · saved results",
+      (sort_by(.finished_at) | reverse[] |
+        "", "\(.layer)  \(.status)  \(.finished_at)",
+        (.items[] | "  \(.status | display)  \(.name | display)  \(.installed | display)"))'
+  fi
 }
 
 inspect_config() {
@@ -348,30 +421,38 @@ run_layer() {
 render_preview() {
   local results=$1
   local check_status
-  if [ "$PREVIEW_SUMMARY" = 1 ]; then
-    if [ "$CONFIG_SOURCE" = example ]; then
-      printf '%s\n' 'Using bundled example targets (preview only).'
-    fi
-    printf '%s\n' "$results" | jq -sr '
-      def count_status($s): map(select(.status == $s)) | length;
-      def display: @json | .[1:-1];
-      def versions:
-        if .status == "outdated" then "\(.installed | display) -> \(.available | display)"
-        elif .installed == "not-installed" or .installed == "unavailable" then ""
-        else (.installed | display) end;
-      [.[].items[]] as $items |
+  if [ "$PREVIEW_SUMMARY" = 1 ] && [ "$CONFIG_SOURCE" = example ]; then
+    printf '%s\n' 'Using bundled example targets (preview only).'
+  fi
+  printf '%s\n' "$results" | jq -sr --argjson attention "$PREVIEW_ATTENTION" \
+    --argjson summary "$PREVIEW_SUMMARY" --arg layer "$SELECTED_LAYER" '
+    def count_status($s): map(select(.status == $s)) | length;
+    def display: @json | .[1:-1];
+    def versions:
+      if .status == "outdated" then "\(.installed | display) -> \(.available | display)"
+      elif .installed == "not-installed" or .installed == "unavailable" then ""
+      else (.installed | display) end;
+    if length == 0 or ($layer != "" and length != 1) then error("unexpected preview result count") else . end |
+    [.[].items[]] as $items |
+    if $attention == 1 then
+      map(.items |= map(select(.status == "outdated" or .status == "unavailable")))
+    else . end |
+    if $summary == 0 then
+      if $layer == "" then . else .[0] end
+    else
       "Preview · no changes",
-      (.[] | if (.items | length) == 0 then "\(.layer)  (no targets configured)"
+      (if $attention == 1 then
+         map(select(.items | length > 0)) |
+         if length == 0 then "No outdated or unavailable packages." else .[] end
+       else .[] end |
+       if type == "string" then .
+       elif (.items | length) == 0 then "\(.layer)  (no targets configured)"
        else .layer, (.items[] | "  \(.status)  \(.name | display)" +
          (versions | if . == "" then "" else "  " + . end)) end),
       "",
       ($items | "\(count_status("outdated")) outdated · \(count_status("current")) current · \(count_status("ahead")) ahead · \(count_status("not-installed")) not installed · \(count_status("unavailable")) unavailable")
-    ' || return 1
-  elif [ -n "$PREVIEW_LAYER" ]; then
-    printf '%s\n' "$results" | jq -e . || return 1
-  else
-    printf '%s\n' "$results" | jq -s . || return 1
-  fi
+    end
+  ' || return 1
   if [ "$PREVIEW_CHECK" = 1 ]; then
     check_status=$(printf '%s\n' "$results" | jq -sr '
       if any(.[].items[]; .status == "unavailable") then 3
@@ -751,7 +832,7 @@ case $COMMAND in
     show_help
     exit $?
     ;;
-  config|doctor|preview|apply|install-schedule|uninstall)
+  config|doctor|report|preview|apply|install-schedule|uninstall)
     if [ $# -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
       show_help
       exit $?
@@ -772,58 +853,86 @@ case $COMMAND in
     [ $# -eq 0 ] || usage
     doctor
     ;;
-  preview)
-    PREVIEW_SUMMARY=0
-    PREVIEW_CHECK=0
-    PREVIEW_LAYER=''
+  report)
+    REPORT_LAYER=''
+    REPORT_JSON=0
     while [ $# -gt 0 ]; do
       case $1 in
-        --summary)
-          [ "$PREVIEW_SUMMARY" = 0 ] || usage
-          PREVIEW_SUMMARY=1
-          shift
-          ;;
-        --check)
-          [ "$PREVIEW_CHECK" = 0 ] || usage
-          PREVIEW_CHECK=1
-          shift
-          ;;
         --layer)
-          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$PREVIEW_LAYER" ] || usage
-          PREVIEW_LAYER=$2
+          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$REPORT_LAYER" ] || usage
+          REPORT_LAYER=$2
           shift 2
+          ;;
+        --json)
+          [ "$REPORT_JSON" = 0 ] || usage
+          REPORT_JSON=1
+          shift
           ;;
         *) usage ;;
       esac
     done
-    [ -z "$PREVIEW_LAYER" ] || validate_layer "$PREVIEW_LAYER"
-    load_config || exit $?
-    acquire_lock
-    preview_layers "$PREVIEW_LAYER"
+    report_results "$REPORT_LAYER" "$REPORT_JSON"
     ;;
-  apply)
-    APPLY_LAYER=''
+  preview|apply)
+    PREVIEW_SUMMARY=0
+    PREVIEW_CHECK=0
+    PREVIEW_ATTENTION=0
+    SELECTED_LAYER=''
     APPLY_CONFIRMED=0
+    ONLY_COUNT=0
+    ONLY_NAMES=()
     while [ $# -gt 0 ]; do
       case $1 in
+        --summary)
+          [ "$COMMAND" = preview ] && [ "$PREVIEW_SUMMARY" = 0 ] || usage
+          PREVIEW_SUMMARY=1
+          shift
+          ;;
+        --attention)
+          [ "$COMMAND" = preview ] && [ "$PREVIEW_ATTENTION" = 0 ] || usage
+          PREVIEW_ATTENTION=1
+          shift
+          ;;
+        --check)
+          [ "$COMMAND" = preview ] && [ "$PREVIEW_CHECK" = 0 ] || usage
+          PREVIEW_CHECK=1
+          shift
+          ;;
         --layer)
-          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$APPLY_LAYER" ] || usage
-          APPLY_LAYER=$2
+          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$SELECTED_LAYER" ] || usage
+          SELECTED_LAYER=$2
+          shift 2
+          ;;
+        --only)
+          [ $# -ge 2 ] && [ -n "$2" ] || usage
+          case $2 in -*) usage ;; esac
+          ONLY_NAMES[ONLY_COUNT]=$2
+          ONLY_COUNT=$((ONLY_COUNT + 1))
           shift 2
           ;;
         --confirm)
-          [ "$APPLY_CONFIRMED" = 0 ] || usage
+          [ "$COMMAND" = apply ] && [ "$APPLY_CONFIRMED" = 0 ] || usage
           APPLY_CONFIRMED=1
           shift
           ;;
         *) usage ;;
       esac
     done
-    [ -n "$APPLY_LAYER" ] || usage
-    validate_layer "$APPLY_LAYER"
-    [ "$APPLY_CONFIRMED" = 1 ] || usage
-    [ "$CONFIG_SOURCE" != example ] || mm_die_usage 'apply requires an explicit existing configuration file'
+    [ -z "$SELECTED_LAYER" ] || validate_layer "$SELECTED_LAYER"
+    if [ "$COMMAND" = apply ]; then
+      [ -n "$SELECTED_LAYER" ] && [ "$APPLY_CONFIRMED" = 1 ] || usage
+      [ "$CONFIG_SOURCE" != example ] || mm_die_usage 'apply requires an explicit existing configuration file'
+    fi
     load_config || exit $?
+    if [ "$ONLY_COUNT" -gt 0 ]; then
+      select_packages "$SELECTED_LAYER" "${ONLY_NAMES[@]}" || exit $?
+    fi
+    if [ "$COMMAND" = preview ]; then
+      acquire_lock
+      preview_layers "$SELECTED_LAYER"
+      exit $?
+    fi
+    APPLY_LAYER=$SELECTED_LAYER
     jq -e --arg layer "$APPLY_LAYER" 'any(.layers[]; .layer == $layer and (.targets | length > 0))' \
       <<< "$CONFIG_PLAN" >/dev/null || mm_die_usage "no explicit targets configured for $APPLY_LAYER"
     acquire_lock

@@ -36,6 +36,110 @@ esac
 MOCK
 }
 
+case_target_selection() {
+  printf '%s\n' 'FORMULAE=jq shellcheck' 'NPM_GLOBALS=@scope/tool prettier' > "$TEST_CONFIG"
+  mock_brew_for_jq
+  mkdir "$MAC_MAINTENANCE_LOCK_DIR"
+  run_capture "$CLI" preview --only jq
+  assert_eq "$CAPTURED_STATUS" 64 'package selection requires a layer'
+  run_capture "$CLI" preview --layer homebrew-formulae --only jq --only jq
+  assert_eq "$CAPTURED_STATUS" 64 'duplicate selection rejected before the lock'
+  run_capture "$CLI" apply --layer homebrew-formulae --only jq --only prettier --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'wrong-layer selection rejects the entire apply'
+  run_capture "$CLI" apply --layer homebrew-formulae --only jq --only --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'option cannot stand in for a selector'
+  run_capture "$CLI" preview --attention --attention
+  assert_eq "$CAPTURED_STATUS" 64 'duplicate attention flag rejected'
+  run_capture "$CLI" apply --layer homebrew-formulae --only 'j*' --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'selectors never expand globs'
+  run_capture "$CLI" apply --layer homebrew-formulae --only '' --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'empty selection cannot expand to whole layer'
+  run_capture "$CLI" apply --layer homebrew-formulae --only jq
+  assert_eq "$CAPTURED_STATUS" 64 'narrow apply still requires confirmation'
+  run_capture "$CLI" apply --layer homebrew-formulae --attention --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'display filter is preview only'
+  MAC_MAINTENANCE_CONFIG='' run_capture "$CLI" apply --layer homebrew-formulae --only jq --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'selection cannot authorize bundled example'
+  rmdir "$MAC_MAINTENANCE_LOCK_DIR"
+  assert_not_exists "$TEST_STATE_DIR" 'bad selections never create state'
+  run_capture "$CLI" preview --only jq --layer homebrew-formulae --check
+  assert_eq "$CAPTURED_STATUS" 2 'check considers selected targets only'
+  assert_eq "$(jq -r '[.items[].name] | join(",")' "$TEST_STDOUT")" jq 'preview contains only requested name'
+  run_capture "$CLI" apply --layer homebrew-formulae --only jq --confirm
+  assert_eq "$CAPTURED_STATUS" 0 'selected update succeeds'
+  assert_eq "$(jq -r '.items[0].status' "$TEST_STDOUT")" applied 'update verified'
+  if grep -q shellcheck "$TEST_CALLS"; then fail 'unselected provider call'; else pass 'unselected targets never queried'; fi
+  assert_eq "$(grep -c '^upgrade --formula jq$' "$TEST_CALLS")" 1 'one selected upgrade'
+  mock_command npm <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+  run_capture "$CLI" preview --layer npm-globals --only prettier --only @scope/tool
+  assert_eq "$(jq -r '[.items[].name] | join(",")' "$TEST_STDOUT")" '@scope/tool,prettier' 'multiple selections preserve config order'
+}
+
+case_attention_preview() {
+  printf '%s\n' 'FORMULAE=jq shellcheck' > "$TEST_CONFIG"
+  mock_brew_for_jq
+  run_capture "$CLI" preview --attention --check
+  assert_eq "$CAPTURED_STATUS" 3 'unavailable metadata wins over known updates'
+  assert_eq "$(jq -r '[.[].items[].status] | join(",")' "$TEST_STDOUT")" outdated,unavailable 'attention JSON retains both problems'
+  : > "$TEST_CALLS.upgraded"
+  run_capture "$CLI" preview --attention --layer homebrew-formulae
+  assert_eq "$(jq -r '[.items[].name] | join(",")' "$TEST_STDOUT")" shellcheck 'single layer attention hides current packages'
+  run_capture "$CLI" preview --summary --attention
+  assert_contains "$CAPTURED_STDOUT" '1 current' 'attention totals cover all checked packages'
+  assert_contains "$CAPTURED_STDOUT" 'unavailable  shellcheck' 'failed check visible'
+  if grep -Eq 'current  jq|no targets configured' "$TEST_STDOUT"; then fail 'attention showed routine rows'; else pass 'attention removes routine rows'; fi
+  run_capture "$CLI" preview --layer homebrew-formulae --only jq --summary --attention --check
+  assert_eq "$CAPTURED_STATUS" 0 'clean focused check'
+  assert_contains "$CAPTURED_STDOUT" 'No outdated or unavailable packages' 'empty attention view is explicit'
+  assert_not_exists "$TEST_STATE_DIR" 'focused preview writes no persistent state'
+}
+
+case_offline_report() {
+  local result="$TEST_STATE_DIR/results/homebrew-formulae.json"
+  run_capture "$CLI" report --json
+  assert_eq "$CAPTURED_STDOUT" '[]' 'empty report is a JSON array'
+  assert_not_exists "$TEST_STATE_DIR" 'report never creates state'
+  write_formula_config
+  mock_brew_for_jq
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  assert_eq "$CAPTURED_STATUS" 0 'fixture stores real apply result'
+  : > "$TEST_CALLS"
+  printf 'bad config\n' > "$TEST_CONFIG"
+  mkdir "$MAC_MAINTENANCE_LOCK_DIR"
+  run_capture "$CLI" report --layer homebrew-formulae
+  assert_eq "$CAPTURED_STATUS" 0 'offline report ignores current config and lock'
+  assert_contains "$CAPTURED_STDOUT" 'applied  jq' 'report names applied packages'
+  assert_contains "$CAPTURED_STDOUT" "$(jq -r .finished_at "$result")" 'report gives completion time'
+  run_capture "$CLI" report --json
+  assert_eq "$(jq -c '.[0]' "$TEST_STDOUT")" "$(jq -c . "$result")" 'report preserves saved data'
+  run_capture "$CLI" report --layer uv-tools
+  assert_contains "$CAPTURED_STDOUT" 'No saved apply results' 'no result for selected layer'
+  run_capture "$CLI" report --layer uv-tools --json
+  assert_eq "$CAPTURED_STDOUT" '[]' 'empty filtered report uses the same JSON shape'
+  run_capture "$CLI" report --layer unknown
+  assert_eq "$CAPTURED_STATUS" 64 'report rejects unknown layer'
+  jq '.layer = "uv-tools" | .status = "error" | .items[0].status = "error"' "$result" > "$TEST_STATE_DIR/results/uv-tools.json"
+  run_capture "$CLI" report
+  assert_contains "$CAPTURED_STDOUT" 'uv-tools  error' 'failed applies are visible'
+  printf '%s\n' '{}' > "$TEST_STATE_DIR/results/uv-tools.json"
+  run_capture "$CLI" report --json
+  assert_eq "$CAPTURED_STATUS" 1 'incomplete result rejected'
+  assert_eq "$CAPTURED_STDOUT" '' 'corruption produces no partial JSON'
+  jq -c '.layer = "uv-tools" | ., .' "$result" > "$TEST_STATE_DIR/results/uv-tools.json"
+  run_capture "$CLI" report --json
+  assert_eq "$CAPTURED_STATUS" 1 'reject multiple JSON documents in one file'
+  cp "$result" "$TEST_STATE_DIR/results/uv-tools.json"
+  run_capture "$CLI" report
+  assert_eq "$CAPTURED_STATUS" 1 'wrong layer rejected'
+  ln -s "$result" "$TEST_STATE_DIR/results/npm-globals.json"
+  run_capture "$CLI" report --layer npm-globals
+  assert_eq "$CAPTURED_STATUS" 1 'report refuses symlinked result'
+  if [ -s "$TEST_CALLS" ]; then fail 'report contacted provider'; else pass 'offline report never calls brew'; fi
+}
+
 case_config_inspection() {
   mkdir "$MAC_MAINTENANCE_LOCK_DIR"
   mock_brew_for_jq
@@ -1857,6 +1961,9 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'target selection' case_target_selection
+run_case 'focused preview' case_attention_preview
+run_case 'offline apply report' case_offline_report
 run_case 'offline configuration' case_config_inspection
 run_case 'configuration validation' case_config_validation
 run_case 'configuration snapshot' case_config_snapshot
