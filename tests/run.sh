@@ -36,6 +36,87 @@ esac
 MOCK
 }
 
+case_config_inspection() {
+  mkdir "$MAC_MAINTENANCE_LOCK_DIR"
+  mock_brew_for_jq
+  printf '# tools\r\n  FORMULAE = jq  node@22\r\nCASKS=\nNPM_GLOBALS=@scope/tool\nUV_TOOLS=ruff' > "$TEST_CONFIG"
+  run_capture "$CLI" config
+  assert_eq "$CAPTURED_STATUS" 0 'offline config works while locked'
+  assert_contains "$CAPTURED_STDOUT" 'MAC_MAINTENANCE_CONFIG' 'config explains source'
+  assert_contains "$CAPTURED_STDOUT" 'jq node@22' 'config normalizes whitespace'
+  assert_contains "$CAPTURED_STDOUT" '4 targets' 'config counts targets'
+  run_capture "$CLI" config --json
+  if jq -e '.source == "environment" and .total == 4 and
+    .layers[0] == {layer:"homebrew-formulae",key:"FORMULAE",targets:["jq","node@22"]} and
+    .layers[1].targets == [] and .layers[2].targets == ["@scope/tool"] and
+    .layers[3].targets == ["ruff"]' "$TEST_STDOUT" >/dev/null; then
+    pass 'JSON describes the exact offline plan'
+  else
+    fail 'JSON describes the exact offline plan'
+  fi
+  MAC_MAINTENANCE_CONFIG='' run_capture "$CLI" config
+  assert_contains "$CAPTURED_STDOUT" 'preview only' 'bundled example clearly labeled'
+  mkdir -p "$TEST_PREFIX/etc"
+  printf '%s\n' 'FORMULAE=jq' > "$TEST_PREFIX/etc/mac-maintenance.conf"
+  MAC_MAINTENANCE_CONFIG='' run_capture "$CLI" config --json
+  assert_eq "$(jq -r .source "$TEST_STDOUT")" prefix 'prefix config takes precedence over example'
+  run_capture "$CLI" config --example
+  assert_eq "$CAPTURED_STDOUT" "$(cat "$REPO_ROOT/config/example.conf")" 'example prints reusable config'
+  printf '%s\n' 'FORMULAE=owner/tap/tool' > "$TEST_CONFIG"
+  run_capture "$CLI" config
+  assert_contains "$CAPTURED_STDOUT" '1 target' 'tap-qualified formula counts once'
+  run_capture "$CLI" config --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'config is read only'
+  if [ -s "$TEST_CALLS" ]; then fail 'config contacted a provider'; else pass 'config never invokes brew'; fi
+  assert_not_exists "$TEST_STATE_DIR" 'config writes no state'
+}
+
+case_config_validation() {
+  local invalid
+  mock_brew_for_jq
+  for invalid in 'FORMULA=oops' 'CASKS broken' 'FORMULAE=other' 'CASKS=one one' 'UV_TOOLS=*' 'NPM_GLOBALS=owner/repo' 'NPM_GLOBALS=tool@latest' 'FORMULAE=../path'; do
+    printf '%s\n' 'FORMULAE=jq' "$invalid" > "$TEST_CONFIG"
+    run_capture "$CLI" preview --check
+    assert_eq "$CAPTURED_STATUS" 64 "rejects $invalid"
+    assert_contains "$CAPTURED_STDERR" 'line 2' 'diagnostic identifies bad line'
+    assert_eq "$CAPTURED_STDOUT" '' 'invalid preview emits no partial report'
+  done
+  printf '%s\n' 'FORMULAE=jq' 'FORMULA=oops' > "$TEST_CONFIG"
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'apply validates the full file before running'
+  MAC_MAINTENANCE_CONFIG="$CASE_ROOT/missing" run_capture "$CLI" preview
+  assert_eq "$CAPTURED_STATUS" 64 'plain preview rejects missing explicit configuration'
+  run_capture "$CLI" config --json
+  assert_eq "$CAPTURED_STATUS" 64 'offline JSON rejects unknown keys'
+  assert_eq "$CAPTURED_STDOUT" '' 'invalid config produces no JSON plan'
+  assert_contains "$CAPTURED_STDERR" 'unknown key' 'offline config explains typos'
+  run_capture "$CLI" config --example
+  assert_eq "$CAPTURED_STATUS" 0 'starter remains available after a configuration error'
+  ln -s "$REPO_ROOT/config/example.conf" "$CASE_ROOT/example-link"
+  MAC_MAINTENANCE_CONFIG="$CASE_ROOT/example-link" run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'an alias of the bundled example cannot authorize apply'
+  if [ -s "$TEST_CALLS" ]; then fail 'bad config reached brew'; else pass 'bad config rejected before provider calls'; fi
+  assert_not_exists "$TEST_STATE_DIR" 'config errors precede state creation'
+  assert_not_exists "$MAC_MAINTENANCE_LOCK_DIR" 'invalid config leaves no lock'
+}
+
+case_config_snapshot() {
+  printf '%s\n' 'FORMULAE=jq' 'NPM_GLOBALS=prettier' > "$TEST_CONFIG"
+  mock_command brew <<'MOCK'
+#!/bin/bash
+printf '%s\n' 'NPM_GLOBALS=changed' > "$ORIGINAL_CONFIG"
+exit 1
+MOCK
+  mock_command npm <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MAC_MAINTENANCE_TEST_CALLS"
+exit 1
+MOCK
+  ORIGINAL_CONFIG="$TEST_CONFIG" run_capture "$CLI" preview
+  assert_eq "$(cat "$TEST_CONFIG")" NPM_GLOBALS=changed 'fixture edited original file between layers'
+  assert_eq "$(jq -r '.[2].items[0].name' "$TEST_STDOUT")" prettier 'all layers use the same validated configuration'
+}
+
 case_release_ordering() {
   printf '%s\n' 'NPM_GLOBALS=prettier' 'UV_TOOLS=ruff' > "$TEST_CONFIG"
   mock_command npm <<'MOCK'
@@ -382,6 +463,8 @@ case_installed_default_config_not_apply_authorization() {
   assert_not_exists "$TEST_PREFIX/etc/mac-maintenance.conf" 'installer publishes no active configuration'
   unset MAC_MAINTENANCE_CONFIG
   mock_brew_for_jq
+  run_capture "$TEST_PREFIX/bin/mac-maintenance" config --json
+  assert_eq "$(jq -r .source "$TEST_STDOUT")" example 'installed CLI finds its example'
   run_capture "$TEST_PREFIX/bin/mac-maintenance" apply --layer homebrew-formulae --confirm
   assert_eq "$CAPTURED_STATUS" 64 'untouched installed config cannot authorize apply'
   assert_not_exists "$MAC_MAINTENANCE_LOCK_DIR" 'untouched installed config fails before lock acquisition'
@@ -614,6 +697,13 @@ case_installer_catalog_validation() {
   if awk -F "$(printf '\t')" 'NF != 3 { exit 1 } END { exit NR != 2 }' "$catalog"; then pass 'duplicate catalog fixture uses real tab-separated fields'; else fail 'duplicate catalog fixture uses real tab-separated fields'; fi
   run_capture "$INSTALLER" --prefix "$TEST_PREFIX" --launch-agents "$TEST_LAUNCH_AGENTS" --preview
   assert_eq "$CAPTURED_STATUS" 1 'installer rejects duplicate catalog layer names'
+
+  {
+    printf '%s\t%s\t%s\n' homebrew-formulae FORMULAE 10-homebrew-formulae.sh
+    printf '%s\t%s\t%s\n' homebrew-casks FORMULAE 20-homebrew-casks.sh
+  } > "$catalog"
+  run_capture "$CLI" config
+  assert_eq "$CAPTURED_STATUS" 1 'two layers cannot consume the same configuration key'
 
   printf '%s\t%s\t%s\n' homebrew-formulae FORMULAE missing-layer.sh > "$catalog"
   if awk -F "$(printf '\t')" 'NF == 3 { found=1 } END { exit !found }' "$catalog"; then pass 'missing-script catalog fixture uses real tab-separated fields'; else fail 'missing-script catalog fixture uses real tab-separated fields'; fi
@@ -1767,6 +1857,9 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'offline configuration' case_config_inspection
+run_case 'configuration validation' case_config_validation
+run_case 'configuration snapshot' case_config_snapshot
 run_case 'release ordering' case_release_ordering
 run_case 'runtime inventory' case_doctor
 run_case 'preview options' case_preview_options

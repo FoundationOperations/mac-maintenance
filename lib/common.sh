@@ -25,30 +25,6 @@ mm_safe_absolute_path() {
   return 0
 }
 
-mm_config_value() {
-  local config_file=$1
-  local config_key=$2
-  [ -f "$config_file" ] || return 0
-  awk -v wanted="$config_key" '
-    /^[[:space:]]*($|#)/ { next }
-    {
-      equals = index($0, "=")
-      if (equals == 0) next
-      key = substr($0, 1, equals - 1)
-      value = substr($0, equals + 1)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-      if (key == wanted) found = value
-    }
-    END { if (found != "") print found }
-  ' "$config_file"
-}
-
-mm_config_key_for_layer() {
-  [ -f "$MM_LAYER_CATALOG" ] || return 1
-  awk -F "$(printf '\t')" -v wanted="$1" '$1 == wanted { print $2; found=1; exit } END { if (!found) exit 1 }' "$MM_LAYER_CATALOG"
-}
-
 mm_validate_layer_catalog() {
   local catalog=$1
   local scripts_dir=$2
@@ -62,7 +38,7 @@ mm_validate_layer_catalog() {
     $1 !~ /^[a-z0-9][a-z0-9-]*$/ { invalid=1 }
     $2 !~ /^[A-Z][A-Z0-9_]*$/ { invalid=1 }
     $3 !~ /^[0-9][A-Za-z0-9._-]*[.]sh$/ { invalid=1 }
-    seen[$1]++ { invalid=1 }
+    seen[$1]++ || keys[$2]++ { invalid=1 }
     END { if (NR == 0 || invalid) exit 1 }
   ' "$catalog" || return 1
   while IFS="$(printf '\t')" read -r layer_name config_key layer_script; do
@@ -73,43 +49,58 @@ mm_validate_layer_catalog() {
   done < "$catalog"
 }
 
-mm_target_is_valid() {
-  local layer=$1
-  local target=$2
-  [ -n "$target" ] || return 1
-  case $target in -*) return 1 ;; esac
-  case $layer in
-    uv-tools)
-      case $target in *[!A-Za-z0-9._+-]*) return 1 ;; esac
-      ;;
-    *)
-      case $target in *[!A-Za-z0-9@._+/-]*) return 1 ;; esac
-      ;;
-  esac
-  case "/$target/" in */../*|*/./*|*'//'*) return 1 ;; esac
-  return 0
+# Compile the entire data file before any provider runs. Use the same grammar
+# for the offline report and for the per-layer snapshots read by the workers.
+mm_config_plan() {
+  local file=$1 source=$2
+  [ -f "$file" ] && [ -r "$file" ] || {
+    printf '%s\n' 'mac-maintenance: expected a readable configuration file' >&2
+    return 64
+  }
+  LC_ALL=C jq -Rsc --rawfile catalog "$MM_LAYER_CATALOG" --arg source "$source" '
+    def fail($line; $why):
+      "mac-maintenance: config line \($line): \($why)\n" | halt_error(64);
+    def trim: gsub("^[ \t]+|[ \t\r]+$"; "");
+    def valid($layer):
+      if $layer == "npm-globals" then
+        test("\\A(@[a-zA-Z0-9~][a-zA-Z0-9._~-]*/)?[a-zA-Z0-9~][a-zA-Z0-9._~-]*\\z")
+      elif $layer == "uv-tools" then
+        test("\\A[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?\\z")
+      else
+        test("\\A([A-Za-z0-9][A-Za-z0-9._+-]*/[A-Za-z0-9][A-Za-z0-9._+-]*/)?[A-Za-z0-9][A-Za-z0-9@._+-]*\\z")
+      end;
+    ($catalog | split("\n") | map(select(length > 0) | split("\t") |
+      {layer:.[0], key:.[1]})) as $catalog_rows |
+    (split("\n") | to_entries) as $lines |
+    (reduce $lines[] as $entry ({};
+      ($entry.key + 1) as $line |
+      ($entry.value | trim) as $row |
+      if $row == "" or ($row | startswith("#")) then .
+      elif ($row | contains("=") | not) then fail($line; "expected KEY=value")
+      else
+        ($row | split("=")) as $parts |
+        ($parts[0] | trim) as $key |
+        ([$catalog_rows[] | select(.key == $key) | .layer][0]) as $layer |
+        if $layer == null then fail($line; "unknown key (see --help)")
+        elif has($key) then fail($line; "duplicate key \($key)")
+        elif ($parts | length) != 2 then fail($line; "expected one = for \($key)")
+        else
+          ($parts[1] | [scan("[^ \t]+")]) as $names |
+          if any($names[]; valid($layer) | not) then fail($line; "invalid target for \($key)")
+          elif ($names | unique | length) != ($names | length) then fail($line; "duplicate target for \($key)")
+          else .[$key] = $names end
+        end
+      end
+    )) as $values |
+    ($catalog_rows | map(. + {targets: ($values[.key] // [])})) as $layers |
+    {source:$source, total:([$layers[].targets | length] | add // 0), layers:$layers}
+  ' < "$file"
 }
 
 mm_targets_for_layer() {
-  local layer=$1
-  local config_file=$2
-  local config_key
-  local configured
-  local target
-  local glob_was_disabled=0
-  config_key=$(mm_config_key_for_layer "$layer") || return 64
-  configured=$(mm_config_value "$config_file" "$config_key")
-  case $- in *f*) glob_was_disabled=1 ;; esac
-  set -f
-  for target in $configured; do
-    mm_target_is_valid "$layer" "$target" || {
-      [ "$glob_was_disabled" = 1 ] || set +f
-      printf 'mac-maintenance: invalid target "%s" for %s\n' "$target" "$layer" >&2
-      return 64
-    }
-    printf '%s\n' "$target"
-  done
-  [ "$glob_was_disabled" = 1 ] || set +f
+  local plan
+  plan=$(mm_config_plan "$2" snapshot) || return $?
+  jq -r --arg layer "$1" '.layers[] | select(.layer == $layer) | .targets[]' <<< "$plan"
 }
 
 mm_now() {
