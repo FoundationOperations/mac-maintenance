@@ -5,8 +5,8 @@ reporting and applying selected macOS developer-tool updates. It is a new
 public edition of an internally used tool; it is not a mirror of the private
 repository or its history.
 
-Check Homebrew formulae and casks, global npm packages, and uv tools in one
-pass. Only named packages are checked. With no configuration, preview uses
+Check Homebrew formulae and casks, global npm packages, uv tools and Mac
+App Store apps in one pass. Only named packages are checked. With no configuration, preview uses
 [example targets](config/example.conf). Applying changes requires your own
 configuration, one layer, and explicit confirmation.
 
@@ -15,7 +15,10 @@ configuration, one layer, and explicit confirmation.
 | Inspect configured names offline | `mac-maintenance config` |
 | See updates and incomplete checks | `mac-maintenance preview --attention --summary` |
 | Check one configured package | `mac-maintenance preview --layer homebrew-formulae --only jq --summary` |
+| Review and approve individual updates | `mac-maintenance apply --layer homebrew-formulae --interactive --confirm` |
 | Read the latest saved updates offline | `mac-maintenance report` |
+| Review earlier changes | `mac-maintenance report --history` |
+| Read the last saved scheduled check | `mac-maintenance report --scheduled` |
 
 ## Start offline
 
@@ -39,6 +42,7 @@ Offline · 4 targets
   homebrew-casks      CASKS=
   npm-globals         NPM_GLOBALS=prettier
   uv-tools            UV_TOOLS=ruff
+  app-store           APP_STORE=
 
 Set MAC_MAINTENANCE_CONFIG to your own file to customize these targets.
 ```
@@ -121,6 +125,51 @@ Each command reads the configuration and checks versions anew. The preview
 does not reserve a specific version for a later apply. Provider dependency
 changes can still occur when upgrading a selected package.
 
+## Choose updates interactively
+
+Start with your own configuration. This example uses fictional versions.
+
+```console
+$ mac-maintenance apply --layer homebrew-formulae --interactive --confirm
+  1. jq  1.7.0 -> 1.7.1
+  2. shellcheck  0.10.0 -> 0.11.0
+Select numbers separated by spaces (Enter cancels): 1
+Update jq in homebrew-formulae? Type APPLY to proceed: APPLY
+```
+
+Only outdated items appear. Use `--only` to narrow the initial list. Enter
+distinct numbers separated by spaces, then type `APPLY` exactly. Blank input,
+end of input or any other final answer cancels with exit 0 and no saved
+result. Invalid selections exit 64. Prompts go to stderr and completed
+applies produce JSON on stdout. The run lock stays held during review.
+
+The provider checks the installed and offered versions again before each
+selected update. If either changed, that package is skipped with an error.
+Other selected packages can still update. The guard cannot reserve provider
+versions between the check and the update. Check the actual result afterward.
+
+## Mac App Store checks
+
+Install [mas 7](https://github.com/mas-cli/mas/tree/v7.0.0) separately if
+needed. Add numeric IDs from the `id` portion of App Store links to your own
+file, for example `APP_STORE=497799835`. Leave this key empty to skip mas.
+
+```bash
+mac-maintenance preview --layer app-store --only 497799835 --summary
+```
+
+The layer checks `mas version`, then uses `mas list --json ID` and
+`mas outdated --json --inaccurate --verbose ID`. mas uses Spotlight locally
+and Apple’s public catalog for update information. The catalog mode avoids
+the account-dependent accurate check and may miss an update. A clean empty
+outdated response for a verified installation means mas offered no compatible
+update. Unverified installations, failed checks, unsupported clients and
+ambiguous results are `unavailable`. The report keeps IDs and versions,
+omitting raw Spotlight data.
+
+This layer is preview-only. [mas update requires root privileges](https://github.com/mas-cli/mas/tree/v7.0.0#root-privileges).
+Apply exits 64 before invoking mas. Use the App Store app to update.
+
 ## Check from a script
 
 Layer status `ok` means the preview ran. To make the exit code reflect package
@@ -159,7 +208,7 @@ and save no report. To try the fixture without contacting a package manager, run
 - Apply results are validated JSON and are atomically replaced under the state
   directory.
 - Schedule installation and uninstall default to previews.
-- The bundled weekly launchd job runs `preview`, never `apply`.
+- Weekly launchd jobs can check and report. They never run `apply`.
 - The installer records every owned file. Uninstall validates the complete
   manifest before removing only those recorded paths.
 
@@ -180,7 +229,9 @@ their respective layers.
 | Homebrew | Formula and cask metadata and bounded upgrades |
 | Node.js and npm | Global npm package inspection and exact-version installs |
 | uv and curl | Tool inventory, PyPI metadata and constrained upgrades |
-| launchd and plutil | Optional weekly preview and plist validation |
+| mas 7 (optional) | Mac App Store preview for configured IDs |
+| launchd and plutil | Optional weekly check and plist validation |
+| osascript (optional) | Local notifications for scheduled reports |
 | ShellCheck and GitHub Actions | Development and CI only |
 
 On Apple Silicon (including M6), use an arm64 terminal and native tools.
@@ -246,7 +297,40 @@ FORMULAE=jq shellcheck
 CASKS=
 NPM_GLOBALS=prettier
 UV_TOOLS=ruff
+APP_STORE=
 ```
+
+### Optional weekly reports and notifications
+
+Choose one schedule when installing. The default above performs an ordinary
+preview. To save the latest report and request a local notification for
+updates or unavailable checks, use this alternative with a configured
+`etc/mac-maintenance.conf` under the install prefix.
+
+```bash
+mac-maintenance install-schedule --report --notify --preview
+mac-maintenance install-schedule --report --notify --confirm
+```
+
+Omit `--notify` to keep reports silent. The installer writes a user LaunchAgent
+for Monday at 11:00 local time. It leaves existing jobs alone and does not
+load or reload agents. Sign in again to let launchd load a newly installed
+job. An interactive shell’s configuration override is not included in the
+plist.
+
+```bash
+mac-maintenance scheduled-report            # Run a check and save it now
+mac-maintenance report --scheduled         # Read the last saved check offline
+mac-maintenance report --scheduled --json
+```
+
+`scheduled-report` requires your own file, uses preview providers only and
+atomically replaces `scheduled.json` in the state directory. It prints the
+saved JSON. Add `--notify` to request an alert through `osascript`. Alerts
+contain counts and a command to inspect results. Clean checks stay silent.
+Notification visibility depends on macOS permissions and Focus. A failed
+notification command exits 1 after saving the report. A failed check before
+publication leaves the previous report in place, so check its UTC timestamp.
 
 ### How configuration is selected
 
@@ -265,7 +349,8 @@ to validate edits without contacting providers or taking the run lock.
   targets with spaces or tabs. Blank lines and whole-line `#` comments are OK.
 - Homebrew names can include versions (`node@22`) or a full tap path
   (`owner/tap/tool`). npm accepts package names and `@scope/name`. Use a
-  distribution name such as `ruff` for uv. Omit npm versions, URLs, repository
+  distribution name such as `ruff` for uv. App Store IDs use 1–10 decimal
+  digits without a leading zero. Omit npm versions, URLs, repository
   shortcuts, paths, wildcards, quotes and shell expressions.
 - **Compatibility change** — Unknown or repeated keys, malformed assignments,
   invalid targets and repeated names within a key now exit 64 with a line
@@ -288,8 +373,8 @@ mac-maintenance uninstall --preview
 mac-maintenance uninstall --confirm
 ```
 
-The four layers report installed and available versions for configured
-Homebrew formulae, Homebrew casks, npm global packages, and uv tools. Apply
+The four writable layers cover Homebrew formulae and casks, global npm
+packages and uv tools. The fifth layer previews App Store apps. Apply
 upgrades only configured packages that are already installed and outdated.
 Missing packages are skipped rather than installed.
 
@@ -306,11 +391,13 @@ After a successful update command, the npm layer repeats its scoped
 allow a smaller update than PyPI advertises. An unchanged or unverifiable
 result is an error, even if the provider exited successfully.
 
-## Review the last apply
+## Review updates and history
 
 ```bash
 mac-maintenance report
 mac-maintenance report --layer npm-globals --json
+mac-maintenance report --history
+mac-maintenance report --history --layer uv-tools --json
 ```
 
 The text report shows the last saved result per layer, newest first, with
@@ -329,6 +416,21 @@ layer. Layers with no file are omitted. No files means `[]`. Exit 0 means
 the report was read successfully. Inspect each saved `status` for prior
 failures. Corrupt, mismatched or symlinked results fail with exit 1 before
 any report is printed.
+
+`--history` reads the last 30 completed applies across all layers, newest
+first, including results with errors. Filter by layer after retention.
+Successful package changes include `previous` and the verified `installed`
+version. History starts with the first apply using this release. Older
+latest-result files are still readable. Ordinary previews, cancellations and
+scheduled reports never enter history.
+
+Each apply replaces the latest result and then atomically replaces
+`history.json` under the state directory. These are separate writes. If the
+second fails, the latest result remains and the command exits 1. A corrupt
+history blocks another apply. Inspect and move the damaged history aside
+before retrying. Saved results can contain package names and versions.
+Uninstall leaves state files in place. To clear saved history, remove only
+`history.json` from your chosen state directory while no run is active.
 
 Set `MAC_MAINTENANCE_STATE_DIR`, `MAC_MAINTENANCE_CONFIG`,
 `MAC_MAINTENANCE_INSTALL_PREFIX`, or `MAC_MAINTENANCE_LAUNCH_AGENTS_DIR` to
@@ -372,7 +474,7 @@ find bin lib tests \( -type f -name '*.sh' -o -path bin/mac-maintenance \) -prin
 done
 /bin/bash -n install.sh
 /bin/bash -n uninstall.sh
-shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
+shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/reports.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
 plutil -lint launchd/com.foundationoperations.mac-maintenance.weekly.plist
 ```
 

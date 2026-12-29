@@ -63,7 +63,11 @@ cask_versions() {
 for PACKAGE_NAME in $TARGETS; do
   VERSION_ROW=$(cask_versions "$PACKAGE_NAME")
   IFS=$'\t' read -r INSTALLED_VERSION AVAILABLE_VERSION ITEM_STATUS <<< "$VERSION_ROW"
-  if [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
+  BEFORE_VERSION=$INSTALLED_VERSION
+  if [ "$MODE" = apply ] && ! mm_review_matches "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION"; then
+    ITEM_STATUS=error
+    RESULT_STATUS=error
+  elif [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
     if brew upgrade --cask "$PACKAGE_NAME" >/dev/null; then
       VERSION_ROW=$(cask_versions "$PACKAGE_NAME")
       IFS=$'\t' read -r INSTALLED_VERSION AVAILABLE_VERSION ITEM_STATUS <<< "$VERSION_ROW"
@@ -79,7 +83,7 @@ for PACKAGE_NAME in $TARGETS; do
   elif [ "$MODE" = apply ] && [ "$ITEM_STATUS" = not-installed ]; then
     ITEM_STATUS=skipped-not-installed
   fi
-  mm_item_add "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION" "$ITEM_STATUS" || exit 1
+  mm_item_add "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION" "$ITEM_STATUS" "$BEFORE_VERSION" || exit 1
 done
 
 mm_emit_result "$LAYER_NAME" "$MODE" "$LAYER_RISK" "$STARTED_AT" "$RESULT_STATUS"

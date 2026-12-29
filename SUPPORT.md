@@ -22,9 +22,13 @@ bounded, preview-first model.
 - Apply upgrades installed configured packages; it does not install missing
   packages or provide package-version rollback.
 - `report` shows the most recent saved apply per layer. A targeted apply
-  replaces the previous result for that layer. It does not retain a history.
-- The launchd schedule generates a preview but does not deliver notifications
-  or retain its output.
+  replaces the previous result for that layer. `report --history` keeps the
+  last 30 completed applies across layers.
+- App Store checks require mas 7, working Spotlight metadata and catalog
+  access. Use the App Store to install updates.
+- Weekly reports and local notifications are opt-in. Check `report --scheduled`
+  for the saved timestamp and review notification permissions if alerts do
+  not appear. The installer does not activate a live launchd job.
 - Empty install directories may remain after uninstall.
 - Linux CI proves portable shell behavior only; Linux workstations are not a
   supported runtime target.

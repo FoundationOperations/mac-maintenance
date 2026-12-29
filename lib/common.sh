@@ -62,7 +62,8 @@ mm_config_plan() {
       "mac-maintenance: config line \($line): \($why)\n" | halt_error(64);
     def trim: gsub("^[ \t]+|[ \t\r]+$"; "");
     def valid($layer):
-      if $layer == "npm-globals" then
+      if $layer == "app-store" then test("\\A[1-9][0-9]{0,9}\\z")
+      elif $layer == "npm-globals" then
         test("\\A(@[a-zA-Z0-9~][a-zA-Z0-9._~-]*/)?[a-zA-Z0-9~][a-zA-Z0-9._~-]*\\z")
       elif $layer == "uv-tools" then
         test("\\A[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?\\z")
@@ -197,7 +198,9 @@ mm_item_add() {
     --arg installed "$2" \
     --arg available "$3" \
     --arg status "$4" \
-    '{name:$name,installed:$installed,available:$available,status:$status}') || return 1
+    --arg previous "${5:-}" \
+    '{name:$name,installed:$installed,available:$available,status:$status}
+      | if $status == "applied" then .previous = $previous else . end') || return 1
   if [ -n "$MM_ITEMS" ]; then
     MM_ITEMS="$MM_ITEMS
 $item"
@@ -231,6 +234,17 @@ mm_emit_result() {
     --arg status "$status" \
     --argjson items "$items" \
     '{layer:$layer,mode:$mode,risk:$risk,started_at:$started_at,finished_at:$finished_at,status:$status,items:$items}'
+}
+
+# In an interactive apply, compare each live observation with the exact pair
+# the user approved, immediately before issuing that package's update.
+mm_review_matches() {
+  [ -n "${MM_APPROVED_ITEMS:-}" ] || return 0
+  jq -e --arg name "$1" --arg installed "$2" --arg available "$3" '
+    any(.[]; .name == $name and .installed == $installed and .available == $available)
+  ' <<< "$MM_APPROVED_ITEMS" >/dev/null && return 0
+  printf 'mac-maintenance: %s changed since review. Run a fresh preview.\n' "$1" >&2
+  return 1
 }
 
 mm_require_layer_mode() {

@@ -28,7 +28,7 @@ jobs:
       - name: Run hermetic safety tests
         run: bash tests/run.sh
       - name: Run ShellCheck
-        run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
+        run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/reports.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
 
   macos:
     # Branch protection requires the original macos check name.
@@ -67,4 +67,4 @@ jobs:
       - name: Validate launchd property list
         run: plutil -lint launchd/com.foundationoperations.mac-maintenance.weekly.plist
       - name: Run ShellCheck
-        run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
+        run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/reports.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
