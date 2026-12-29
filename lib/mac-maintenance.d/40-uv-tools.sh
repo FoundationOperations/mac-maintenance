@@ -25,18 +25,24 @@ if [ -n "$TARGETS" ] && command -v uv >/dev/null 2>&1; then
   fi
 fi
 
-uv_versions() {
-  local package_name=$1
-  local installed=not-installed
-  local available=unavailable
-  local metadata=''
-  local parsed=''
+uv_installed() {
+  local package_name=$1 installed=not-installed
   if [ "$UV_TOOL_LIST_STATUS" = ok ] && [ -n "$UV_TOOL_LIST" ]; then
     installed=$(printf '%s\n' "$UV_TOOL_LIST" | awk -v wanted="$package_name" '$1 == wanted { sub(/^v/, "", $2); print $2; exit }')
     [ -n "$installed" ] || installed=not-installed
   elif [ "$UV_TOOL_LIST_STATUS" != ok ]; then
     installed=unavailable
   fi
+  printf '%s\n' "$installed"
+}
+
+uv_versions() {
+  local package_name=$1
+  local installed=not-installed
+  local available=unavailable
+  local metadata=''
+  local parsed=''
+  installed=$(uv_installed "$package_name")
   if command -v curl >/dev/null 2>&1; then
     if metadata=$(curl -q -fsS --max-time 10 "https://pypi.org/pypi/$package_name/json" 2>/dev/null); then
       parsed=$(printf '%s\n' "$metadata" | jq -er '.info.version | select(type == "string" and length > 0)' 2>/dev/null) || parsed=unavailable
@@ -50,10 +56,22 @@ for PACKAGE_NAME in $TARGETS; do
   VERSION_ROW=$(uv_versions "$PACKAGE_NAME")
   INSTALLED_VERSION=${VERSION_ROW%%"$(printf '\t')"*}
   AVAILABLE_VERSION=${VERSION_ROW#*"$(printf '\t')"}
-  ITEM_STATUS=$(mm_status_for_versions "$INSTALLED_VERSION" "$AVAILABLE_VERSION")
+  ITEM_STATUS=$(mm_release_status "$LAYER_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION") || exit 1
   if [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
     if uv tool upgrade "$PACKAGE_NAME" >/dev/null; then
-      ITEM_STATUS=applied
+      BEFORE_VERSION=$INSTALLED_VERSION
+      if UV_TOOL_LIST=$(uv tool list 2>/dev/null); then
+        UV_TOOL_LIST_STATUS=ok
+      else
+        UV_TOOL_LIST_STATUS=unavailable
+      fi
+      INSTALLED_VERSION=$(uv_installed "$PACKAGE_NAME")
+      if [ "$(mm_release_status "$LAYER_NAME" "$BEFORE_VERSION" "$INSTALLED_VERSION")" = outdated ]; then
+        ITEM_STATUS=applied
+      else
+        ITEM_STATUS=error
+        RESULT_STATUS=error
+      fi
     else
       ITEM_STATUS=error
       RESULT_STATUS=error

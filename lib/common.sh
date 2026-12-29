@@ -116,6 +116,51 @@ mm_now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
+# Decode a single brew info response in one jq process. Keep list output as a
+# fallback when the provider omits the installed version.
+mm_brew_metadata() {
+  jq -ers --arg kind "$1" --arg fallback "$2" '
+    def version: select(type == "string" and length > 0 and (test("[[:cntrl:]]") | not));
+    select(length == 1) | .[0] |
+    (if $kind == "formula" then .formulae[0] else .casks[0] end) as $pkg |
+    (if $kind == "formula" then
+       ($pkg.versions.stable | version) as $stable |
+       ($pkg.revision // 0 | select(type == "number" and . >= 0)) as $rev |
+       if $rev > 0 then "\($stable)_\($rev)" else $stable end
+     else $pkg.version | version end) as $latest |
+    (if $kind == "formula" then $pkg.installed[0].version
+     elif ($pkg.installed | type) == "array" then $pkg.installed[0]
+     else $pkg.installed end) as $installed |
+    [ (($installed | version) // $fallback), $latest,
+      (if ($pkg.outdated | type) == "boolean" then ($pkg.outdated | tostring) else "unknown" end)
+    ] | @tsv'
+}
+
+# Compare only canonical numeric releases. Other formats need provider-specific
+# ordering (e.g. Python epochs or SemVer prereleases), so skip them safely.
+mm_release_status() {
+  local layer=$1 installed=$2 available=$3
+  if [ "$installed" = not-installed ] || [ "$installed" = unavailable ] || [ "$available" = unavailable ]; then
+    mm_status_for_versions "$installed" "$available"
+    return
+  fi
+  jq -nr --arg layer "$layer" --arg installed "$installed" --arg available "$available" '
+    # Digit count then lexical order avoids rounding large components.
+    # Removing trailing zeros implements Python release-segment padding.
+    def release:
+      if ($layer == "npm-globals" and (split(".") | length) != 3)
+         or (test("\\A(0|[1-9][0-9]*)([.](0|[1-9][0-9]*))*\\z") | not)
+      then null
+      else split(".") | reverse | until(.[0] != "0"; .[1:]) | reverse
+        | map([length, .])
+      end;
+    ($installed | release) as $local | ($available | release) as $remote |
+    if $local == null or $remote == null then "unavailable"
+    elif $local < $remote then "outdated"
+    elif $local > $remote then "ahead"
+    else "current" end'
+}
+
 mm_status_for_versions() {
   local installed=$1
   local available=$2

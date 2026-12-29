@@ -23,13 +23,12 @@ formula_versions() {
   local listing=''
   local metadata=''
   local parsed=''
-  local metadata_installed=''
   local metadata_outdated=unknown
   local item_status=unavailable
   local command_failed=0
   if command -v brew >/dev/null 2>&1; then
     if listing=$(brew list --versions --formula "$package_name" 2>/dev/null); then
-      parsed=$(printf '%s\n' "$listing" | awk 'NR == 1 && NF >= 2 { print $2 }')
+      read -r _ parsed _ <<< "$listing"
       if [ -n "$listing" ] && [ -z "$parsed" ]; then
         command_failed=1
       elif [ -n "$parsed" ]; then
@@ -37,16 +36,11 @@ formula_versions() {
       fi
     fi
     if metadata=$(brew info --json=v2 --formula "$package_name" 2>/dev/null); then
-      parsed=$(printf '%s\n' "$metadata" | jq -er '
-        .formulae[0] as $formula
-        | ($formula.versions.stable | select(type == "string" and length > 0)) as $stable
-        | ($formula.revision // 0 | select(type == "number" and . >= 0)) as $revision
-        | if $revision > 0 then "\($stable)_\($revision)" else $stable end
-      ' 2>/dev/null) || parsed=unavailable
-      available=$parsed
-      metadata_installed=$(printf '%s\n' "$metadata" | jq -er '.formulae[0].installed[0].version | select(type == "string" and length > 0)' 2>/dev/null) || metadata_installed=''
-      [ -z "$metadata_installed" ] || installed=$metadata_installed
-      metadata_outdated=$(printf '%s\n' "$metadata" | jq -er '.formulae[0].outdated | select(type == "boolean") | if . then "true" else "false" end' 2>/dev/null) || metadata_outdated=unknown
+      if parsed=$(mm_brew_metadata formula "$installed" <<< "$metadata" 2>/dev/null); then
+        IFS=$'\t' read -r installed available metadata_outdated <<< "$parsed"
+      else
+        command_failed=1
+      fi
     else
       command_failed=1
     fi
@@ -68,17 +62,11 @@ formula_versions() {
 
 for PACKAGE_NAME in $TARGETS; do
   VERSION_ROW=$(formula_versions "$PACKAGE_NAME")
-  INSTALLED_VERSION=${VERSION_ROW%%"$(printf '\t')"*}
-  VERSION_REMAINDER=${VERSION_ROW#*"$(printf '\t')"}
-  AVAILABLE_VERSION=${VERSION_REMAINDER%%"$(printf '\t')"*}
-  ITEM_STATUS=${VERSION_REMAINDER#*"$(printf '\t')"}
+  IFS=$'\t' read -r INSTALLED_VERSION AVAILABLE_VERSION ITEM_STATUS <<< "$VERSION_ROW"
   if [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
     if brew upgrade --formula "$PACKAGE_NAME" >/dev/null; then
       VERSION_ROW=$(formula_versions "$PACKAGE_NAME")
-      INSTALLED_VERSION=${VERSION_ROW%%"$(printf '\t')"*}
-      VERSION_REMAINDER=${VERSION_ROW#*"$(printf '\t')"}
-      AVAILABLE_VERSION=${VERSION_REMAINDER%%"$(printf '\t')"*}
-      ITEM_STATUS=${VERSION_REMAINDER#*"$(printf '\t')"}
+      IFS=$'\t' read -r INSTALLED_VERSION AVAILABLE_VERSION ITEM_STATUS <<< "$VERSION_ROW"
       if [ "$ITEM_STATUS" = current ]; then
         ITEM_STATUS=applied
       else

@@ -24,7 +24,7 @@ Preview · no changes
 homebrew-formulae
   outdated  jq  1.7.0 -> 1.7.1
 
-1 outdated · 0 current · 0 not installed · 0 unavailable
+1 outdated · 0 current · 0 ahead · 0 not installed · 0 unavailable
 ```
 
 Omit `--layer homebrew-formulae` to see all layers. Empty layers are labeled.
@@ -57,7 +57,7 @@ checking the bundled example.
 | --- | --- |
 | 0 | No updates found. Missing packages and empty target lists are skipped. |
 | 2 | At least one configured package is outdated. |
-| 3 | Some metadata is unavailable. Review the report for any known updates too. |
+| 3 | Some metadata is unavailable or a version cannot be compared safely. Review the report for any known updates too. |
 | 64 | Invalid arguments, invalid targets, or a missing or unreadable configuration file. |
 | 75 | Another process holds the lock. |
 
@@ -90,12 +90,35 @@ report. To try the fixture without contacting a package manager, run
 
 ## Requirements and support boundary
 
-The v1 supported workstation target is macOS 14 Sonoma with the system Bash
-3.2, `jq`, and whichever package tools the selected layers use: Homebrew, npm,
-or uv. CI exercises the hermetic tests on macOS 15 with system Bash 3.2.
-That check does not extend workstation support to other releases.
-CI also uses `ubuntu-latest` as a hermetic shell-test environment; Linux is not
-a supported workstation target.
+Run `bin/mac-maintenance doctor` from the checkout or `mac-maintenance doctor`
+after installation. It reports the OS, process architecture, CPU, translation
+status, Bash and jq versions, and whether optional tools are present. It uses
+`uname`, macOS `sw_vers`, `sysctl` and `file`, and `jq --version`. It does
+not run package managers, contact registries, print paths or write state.
+A missing jq makes the command fail. Optional tools are required only for
+their respective layers.
+
+| Component | Role |
+| --- | --- |
+| macOS system `/bin/bash` 3.2 and standard Unix utilities | CLI, installation, locking and layer execution |
+| jq | JSON input, release comparison and reports |
+| Homebrew | Formula and cask metadata and bounded upgrades |
+| Node.js and npm | Global npm package inspection and exact-version installs |
+| uv and curl | Tool inventory, PyPI metadata and constrained upgrades |
+| launchd and plutil | Optional weekly preview and plist validation |
+| ShellCheck and GitHub Actions | Development and CI only |
+
+On Apple Silicon (including M6), use an arm64 terminal and native tools.
+Check for `arm64` and `Native process` in the doctor output. Universal binaries
+can support both architectures. Scripts such as npm use an interpreter, so
+check Node as well. The weekly job searches `/opt/homebrew/bin` first and
+does not source interactive shell profiles. A version manager available only
+in your shell may therefore be absent from the scheduled job.
+
+The original workstation target is macOS 14 Sonoma. CI runs the hermetic suite
+on macOS 15 and 26 arm64 with system Bash, plus Ubuntu for shell portability.
+Linux is not a supported workstation target. A hosted arm64 check verifies
+architecture, not a particular chip model.
 
 Homebrew is an external runtime dependency. This repository does not vendor
 Homebrew code. Preview needs network-accessible package metadata to report
@@ -170,6 +193,19 @@ The four layers report installed and available versions for configured
 Homebrew formulae, Homebrew casks, npm global packages, and uv tools. Apply
 upgrades only configured packages that are already installed and outdated.
 Missing packages are skipped rather than installed.
+
+For npm, comparison accepts three numeric components. For uv, it accepts
+numeric release segments and treats trailing zeros as equivalent. An installed
+release newer than the registry is `ahead` and skipped. Unsupported formats
+(including prereleases, local builds and Python epochs) are `unavailable`
+and skipped. Check those manually. These rules do not change Homebrew's own
+outdated flag.
+
+After a successful update command, the npm layer repeats its scoped
+`npm list` and requires the requested version. The uv layer refreshes
+`uv tool list` and requires a version increase. A saved uv constraint can
+allow a smaller update than PyPI advertises. An unchanged or unverifiable
+result is an error, even if the provider exited successfully.
 
 Successful applies store their latest result at
 `~/Library/Application Support/mac-maintenance/results/<layer>.json` by default.

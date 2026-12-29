@@ -42,6 +42,7 @@ LAYER_RESULT=''
 print_usage() {
   cat <<'USAGE'
 Usage:
+  mac-maintenance doctor
   mac-maintenance preview [--layer NAME] [--summary] [--check]
   mac-maintenance apply --layer NAME --confirm
   mac-maintenance install-schedule [--preview|--confirm]
@@ -55,14 +56,49 @@ show_help() {
 
 With no command, preview all layers as JSON. Preview never installs updates.
   --summary   Show package versions and totals as text instead of JSON.
-  --check     Exit 0 for no updates, 2 for outdated, 3 for unavailable
-              metadata (takes precedence). Missing packages are skipped.
+  --check     Exit 0 for no updates, 2 for outdated, 3 for unavailable metadata
+              or unsupported versions (takes precedence). Missing packages are skipped.
 
 Layers               Configuration key
 HELP
   mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" || return 1
   awk -F "$(printf '\t')" '{printf "  %-19s%s\n", $1, $2}' "$MM_LAYER_CATALOG" || return 1
   printf '\n%s\n' 'Example: mac-maintenance preview --summary --layer homebrew-formulae'
+}
+
+# Do not run optional package managers or load configuration during diagnosis.
+doctor() {
+  local os arch translated tool executable description
+  os=$(uname -s)
+  arch=$(uname -m)
+  printf 'System: %s (%s)\n' "$os" "$arch"
+  if [ "$os" = Darwin ]; then
+    printf 'macOS: %s\n' "$(/usr/bin/sw_vers -productVersion)"
+    printf 'Processor: %s\n' "$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null || printf unknown)"
+    translated=$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || printf unknown)
+    case $translated in
+      1) printf '%s\n' 'Rosetta translation detected. Use a native terminal and arm64 tools.' ;;
+      0) printf '%s\n' 'Native process' ;;
+      *) printf '%s\n' 'Translation status unknown' ;;
+    esac
+  fi
+  printf 'Bash: %s\n' "$BASH_VERSION"
+  for tool in jq brew node npm uv curl; do
+    if ! executable=$(type -P "$tool"); then
+      printf '%s: missing\n' "$tool"
+      continue
+    fi
+    description=present
+    if [ "$os" = Darwin ]; then
+      case $(/usr/bin/file -Lb "$executable" 2>/dev/null) in
+        *arm64*) description='arm64 capable' ;;
+        *x86_64*) description='Intel only' ;;
+        *script*) description='script' ;;
+      esac
+    fi
+    printf '%s: %s\n' "$tool" "$description"
+  done
+  jq --version
 }
 
 usage() {
@@ -283,7 +319,7 @@ render_preview() {
        else .layer, (.items[] | "  \(.status)  \(.name | display)" +
          (versions | if . == "" then "" else "  " + . end)) end),
       "",
-      ($items | "\(count_status("outdated")) outdated · \(count_status("current")) current · \(count_status("not-installed")) not installed · \(count_status("unavailable")) unavailable")
+      ($items | "\(count_status("outdated")) outdated · \(count_status("current")) current · \(count_status("ahead")) ahead · \(count_status("not-installed")) not installed · \(count_status("unavailable")) unavailable")
     ' || return 1
   elif [ -n "$PREVIEW_LAYER" ]; then
     printf '%s\n' "$results" | jq -e . || return 1
@@ -669,7 +705,7 @@ case $COMMAND in
     show_help
     exit $?
     ;;
-  preview|apply|install-schedule|uninstall)
+  doctor|preview|apply|install-schedule|uninstall)
     if [ $# -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
       show_help
       exit $?
@@ -678,6 +714,10 @@ case $COMMAND in
 esac
 
 case $COMMAND in
+  doctor)
+    [ $# -eq 0 ] || usage
+    doctor
+    ;;
   preview)
     PREVIEW_SUMMARY=0
     PREVIEW_CHECK=0

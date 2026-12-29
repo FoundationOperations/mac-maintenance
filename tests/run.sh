@@ -36,6 +36,84 @@ esac
 MOCK
 }
 
+case_release_ordering() {
+  printf '%s\n' 'NPM_GLOBALS=prettier' 'UV_TOOLS=ruff' > "$TEST_CONFIG"
+  mock_command npm <<'MOCK'
+#!/bin/bash
+case "$*" in
+  'list -g --depth=0 --json prettier')
+    version=$BEFORE
+    [ ! -e "$MAC_MAINTENANCE_TEST_CALLS.changed" ] || version=$AFTER
+    printf '{"dependencies":{"prettier":{"version":"%s"}}}\n' "$version" ;;
+  'view prettier version --json') printf '"%s"\n' "$LATEST" ;;
+  "install -g prettier@$LATEST") echo "$*" >> "$MAC_MAINTENANCE_TEST_CALLS.changed" ;;
+  *) exit 97 ;;
+esac
+MOCK
+  mock_command uv <<'MOCK'
+#!/bin/bash
+case "$*" in
+  'tool list')
+    version=$BEFORE
+    [ ! -e "$MAC_MAINTENANCE_TEST_CALLS.changed" ] || version=$AFTER
+    printf 'ruff v%s\n' "$version" ;;
+  'tool upgrade ruff') echo "$*" >> "$MAC_MAINTENANCE_TEST_CALLS.changed" ;;
+  *) exit 97 ;;
+esac
+MOCK
+  mock_command curl <<'MOCK'
+#!/bin/bash
+printf '{"info":{"version":"%s"}}\n' "$LATEST"
+MOCK
+  local layer before latest expected code after
+  while read -r layer before latest expected code after; do
+    if [ -f "$TEST_CALLS.changed" ]; then mv "$TEST_CALLS.changed" "$TEST_CALLS.previous"; fi
+    BEFORE=$before LATEST=$latest AFTER=$after run_capture "$CLI" apply --layer "$layer" --confirm
+    assert_eq "$CAPTURED_STATUS" "$code" "$layer $before to $latest exit"
+    assert_eq "$(jq -r '.items[0].status' "$TEST_STDOUT")" "$expected" "$layer $before to $latest status"
+    if [ "$after" = skip ]; then
+      assert_not_exists "$TEST_CALLS.changed" "$layer leaves $before untouched"
+    else
+      assert_file_exists "$TEST_CALLS.changed" "$layer attempted update"
+      assert_eq "$(jq -r '.items[0].installed' "$TEST_STDOUT")" "$after" "$layer reports observed version"
+    fi
+  done <<'CASES'
+npm-globals 1.10.0 1.9.9 ahead 0 skip
+npm-globals 2.0.0-beta.1 1.9.9 unavailable 0 skip
+npm-globals 1.0.0 latest unavailable 0 skip
+npm-globals 1.0.0 1.01.0 unavailable 0 skip
+npm-globals 1.9.9 1.10.0 applied 0 1.10.0
+npm-globals 1.9.9 1.10.0 error 1 1.9.9
+uv-tools 2.0 1.99.0 ahead 0 skip
+uv-tools 1.0 1.0.0 current 0 skip
+uv-tools 2.0rc1 1.0 unavailable 0 skip
+uv-tools 1.0 1.0.post1 unavailable 0 skip
+uv-tools 1.9 2.0 applied 0 1.10
+uv-tools 1.9 2.0 error 1 1.9
+CASES
+  BEFORE=2.0.0 LATEST=1.9.0 AFTER=2.0.0 run_capture "$CLI" preview --summary --check
+  assert_eq "$CAPTURED_STATUS" 0 'ahead packages do not trigger updates'
+  assert_contains "$CAPTURED_STDOUT" '2 ahead' 'summary counts ahead packages'
+}
+
+case_doctor() {
+  mkdir "$MAC_MAINTENANCE_LOCK_DIR"
+  mock_command brew <<'MOCK'
+#!/bin/bash
+echo called >> "$MAC_MAINTENANCE_TEST_CALLS"
+exit 97
+MOCK
+  run_capture "$CLI" doctor
+  assert_eq "$CAPTURED_STATUS" 0 'doctor runs without lock'
+  assert_contains "$CAPTURED_STDOUT" "$(uname -m)" 'doctor shows process architecture'
+  assert_contains "$CAPTURED_STDOUT" 'brew' 'doctor lists optional providers'
+  assert_contains "$CAPTURED_STDOUT" 'jq-' 'doctor identifies jq version'
+  assert_not_exists "$TEST_STATE_DIR" 'doctor writes no state'
+  if [ -s "$TEST_CALLS" ]; then fail 'doctor invoked brew'; else pass 'doctor avoids provider execution'; fi
+  run_capture "$CLI" doctor --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'doctor rejects mutation flags'
+}
+
 case_preview_options() {
   write_formula_config
   mock_brew_for_jq
@@ -1668,6 +1746,8 @@ MOCK
 case_public_ci_isolated() {
   assert_file_exists "$WORKFLOW" 'public CI workflow exists'
   if grep -q 'ubuntu-latest' "$WORKFLOW"; then pass 'CI uses GitHub-hosted Ubuntu'; else fail 'CI uses GitHub-hosted Ubuntu'; fi
+  if grep -Eq '^[[:space:]]+check: macos$' "$WORKFLOW"; then pass 'CI preserves required macos check name'; else fail 'CI preserves required macos check name'; fi
+  if grep -q 'macos-26' "$WORKFLOW" && grep -q 'arm64' "$WORKFLOW"; then pass 'CI checks native Apple Silicon'; else fail 'CI checks native Apple Silicon'; fi
   if grep -q 'macos-15' "$WORKFLOW"; then pass 'CI uses GitHub-hosted macOS 15'; else fail 'CI uses GitHub-hosted macOS 15'; fi
   if grep -Eqi 'self-hosted|secrets\.' "$WORKFLOW"; then fail 'CI contains no self-hosted runner or production secret reference'; else pass 'CI contains no self-hosted runner or production secret reference'; fi
   if grep -Eq 'uses:[[:space:]]+[^[:space:]]+@v[0-9]+' "$WORKFLOW"; then fail 'CI actions are pinned to immutable commits'; else pass 'CI actions are pinned to immutable commits'; fi
@@ -1687,6 +1767,8 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'release ordering' case_release_ordering
+run_case 'runtime inventory' case_doctor
 run_case 'preview options' case_preview_options
 run_case 'default preview safety' case_no_args_preview
 run_case 'preview lock-path safety' case_preview_missing_lock_parent
