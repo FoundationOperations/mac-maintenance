@@ -36,6 +36,197 @@ esac
 MOCK
 }
 
+case_interactive_apply() {
+  write_formula_config
+  mock_brew_for_jq
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive
+  assert_eq "$CAPTURED_STATUS" 64 'review still requires explicit --confirm'
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive --confirm </dev/null
+  assert_eq "$CAPTURED_STATUS" 0 'end of input cancels review'
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive --confirm <<< $'1\nno'
+  assert_eq "$CAPTURED_STATUS" 0 'declining final approval cancels'
+  assert_not_exists "$TEST_STATE_DIR" 'cancelled review writes no state'
+  assert_not_exists "$TEST_CALLS.upgraded" 'cancelled review performs no upgrades'
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive --confirm <<< $'2\nAPPLY'
+  assert_eq "$CAPTURED_STATUS" 64 'unknown selection rejected'
+  assert_not_exists "$TEST_CALLS.upgraded" 'invalid selection cannot apply'
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive --confirm <<< $'1\nAPPLY'
+  assert_eq "$CAPTURED_STATUS" 0 'reviewed upgrade succeeds'
+  assert_contains "$CAPTURED_STDERR" '1.7.0 -> 1.7.1' 'review presents installed and proposed versions'
+  assert_eq "$(jq -r '.items[0].status' "$TEST_STDOUT")" applied 'interactive output is still JSON'
+  run_capture "$CLI" apply --layer homebrew-formulae --interactive --confirm </dev/null
+  assert_contains "$CAPTURED_STDERR" 'No outdated' 'nothing to approve exits without prompting'
+  assert_eq "$(grep -c '^upgrade' "$TEST_CALLS")" 1 'only one approved update'
+}
+
+case_review_drift() {
+  printf '%s\n' 'NPM_GLOBALS=one two' > "$TEST_CONFIG"
+  mock_command npm <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MAC_MAINTENANCE_TEST_CALLS"
+case $1 in
+  list) echo '{"dependencies":{"one":{"version":"1.0.0"},"two":{"version":"1.0.0"}}}' ;;
+  view)
+    if [ -e "$MAC_MAINTENANCE_TEST_CALLS.$2" ]; then echo '"3.0.0"'; else echo '"2.0.0"'; fi
+    : > "$MAC_MAINTENANCE_TEST_CALLS.$2" ;;
+  *) exit 97 ;;
+esac
+MOCK
+  run_capture "$CLI" apply --layer npm-globals --interactive --confirm <<< $'2\nAPPLY'
+  assert_eq "$CAPTURED_STATUS" 1 'changed proposal fails'
+  assert_contains "$CAPTURED_STDERR" 'changed' 'explains drift'
+  assert_eq "$(jq -r '.[0].status' "$TEST_STATE_DIR/history.json")" error 'failed apply stored in history'
+  assert_eq "$(grep -c '^view one ' "$TEST_CALLS")" 1 'unselected package only previewed'
+  if grep -q '^install' "$TEST_CALLS"; then fail 'changed version reached install'; else pass 'changed version never installed'; fi
+}
+
+case_history() {
+  write_formula_config
+  mock_brew_for_jq
+  run_capture "$CLI" report --history --json
+  assert_eq "$CAPTURED_STDOUT" '[]' 'empty history'
+  assert_not_exists "$TEST_STATE_DIR" 'history reads are offline'
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  run_capture "$CLI" report --history --json
+  assert_eq "$(jq -r '[.[].items[0].status] | join(",")' "$TEST_STDOUT")" current,applied 'prior results survive newer runs newest first'
+  assert_eq "$(jq -r '.[1].items[0].previous' "$TEST_STDOUT")" 1.7.0 'history preserves previous version'
+  run_capture "$CLI" report --history
+  assert_contains "$CAPTURED_STDOUT" '1.7.0 -> 1.7.1' 'history shows actual version change'
+  run_capture "$CLI" report --history --layer uv-tools --json
+  assert_eq "$CAPTURED_STDOUT" '[]' 'history layer filter'
+  jq '[range(30) as $i | .[0]]' "$TEST_STATE_DIR/history.json" > "$CASE_ROOT/seed"
+  cp "$CASE_ROOT/seed" "$TEST_STATE_DIR/history.json"
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  assert_eq "$(jq length "$TEST_STATE_DIR/history.json")" 30 'retention bounded to 30'
+  printf 'invalid' > "$TEST_STATE_DIR/history.json"
+  : > "$TEST_CALLS"
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm
+  assert_eq "$CAPTURED_STATUS" 1 'unreadable history blocks apply'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'history checked before provider mutation'
+  assert_eq "$(cat "$TEST_STATE_DIR/history.json")" invalid 'bad history preserved'
+  mv "$TEST_STATE_DIR/history.json" "$CASE_ROOT/corrupt"
+  ln -s "$CASE_ROOT/seed" "$TEST_STATE_DIR/history.json"
+  run_capture "$CLI" report --history
+  assert_eq "$CAPTURED_STATUS" 1 'history rejects symlink'
+}
+
+case_app_store() {
+  printf '%s\n' 'APP_STORE=123456 987654' > "$TEST_CONFIG"
+  mock_command mas <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MAC_MAINTENANCE_TEST_CALLS"
+case "$*" in
+  version) echo 7.0.0 ;;
+  'list --json 123456') echo '{"adamID":123456,"version":"1.0","name":"Example"}' ;;
+  'outdated --json --inaccurate --verbose 123456') echo '{"adamID":123456,"version":"1.0","newVersion":"2.0"}' ;;
+  'list --json 987654') echo '{"adamID":987654,"version":"3.1"}' ;;
+  'outdated --json --inaccurate --verbose 987654') exit 0 ;;
+  *) exit 97 ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer app-store --check
+  assert_eq "$CAPTURED_STATUS" 2 'App Store reports available update'
+  assert_eq "$(jq -r '[.items[].status]|join(",")' "$TEST_STDOUT")" outdated,current 'numeric IDs are checked separately'
+  assert_eq "$(jq -r '.items[0].available' "$TEST_STDOUT")" 2.0 'App Store version reported'
+  : > "$TEST_CALLS"
+  run_capture "$CLI" apply --layer app-store --only 123456 --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'root-requiring App Store update rejected'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'no privileged command attempted'
+  printf '%s\n' 'APP_STORE=0' > "$TEST_CONFIG"
+  run_capture "$CLI" config
+  assert_eq "$CAPTURED_STATUS" 64 'zero app ID rejected'
+  printf '%s\n' 'APP_STORE=some.app' > "$TEST_CONFIG"
+  run_capture "$CLI" config
+  assert_eq "$CAPTURED_STATUS" 64 'only numeric IDs accepted'
+  printf '%s\n' 'APP_STORE=123456' > "$TEST_CONFIG"
+  mock_command mas <<'MOCK'
+#!/bin/bash
+case $1 in
+  version) echo 7.0.0 ;;
+  list) echo '{"adamID":123456,"version":"1.0"}' ;;
+  outdated) echo 'lookup failed' >&2 ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer app-store --check
+  assert_eq "$CAPTURED_STATUS" 3 'provider diagnostics cannot look current'
+  mock_command mas <<'MOCK'
+#!/bin/bash
+case $1 in
+  version) echo 7.0.0 ;;
+  list) echo '{"adamID":999,"version":"1.0"}' ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer app-store --check
+  assert_eq "$CAPTURED_STATUS" 3 'foreign app ignored'
+  mock_command mas <<'MOCK'
+#!/bin/bash
+case $1 in
+  version) echo 6.0.0 ;;
+  *) echo unexpected >> "$MAC_MAINTENANCE_TEST_CALLS" ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer app-store --check
+  assert_eq "$CAPTURED_STATUS" 3 'unsupported mas version unavailable'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'incompatible client receives no app queries'
+}
+
+case_scheduled_reporting() {
+  write_formula_config
+  mock_brew_for_jq
+  mock_command osascript <<'MOCK'
+#!/bin/bash
+echo "$*" >> "$MAC_MAINTENANCE_TEST_CALLS.alerts"
+MOCK
+  run_capture "$CLI" scheduled-report
+  assert_eq "$CAPTURED_STATUS" 0 'explicit scheduled check succeeds'
+  assert_not_exists "$TEST_CALLS.alerts" 'notifications off by default'
+  run_capture "$CLI" report --scheduled --json
+  assert_eq "$(jq -r '.[0].items[0].name' "$TEST_STDOUT")" jq 'read saved scheduled result offline'
+  run_capture "$CLI" scheduled-report --notify
+  assert_eq "$CAPTURED_STATUS" 0 'notification opt-in'
+  assert_contains "$(cat "$TEST_CALLS.alerts")" '1 outdated' 'alert summarizes findings'
+  if grep -q 'jq' "$TEST_CALLS.alerts"; then fail 'alert leaked package'; else pass 'alerts omit names'; fi
+  : > "$TEST_CALLS.upgraded"
+  run_capture "$CLI" scheduled-report --notify
+  assert_eq "$(wc -l < "$TEST_CALLS.alerts" | tr -d ' ')" 1 'clean runs stay quiet'
+  run_capture "$CLI" report --scheduled
+  assert_contains "$CAPTURED_STDOUT" '1 current' 'text report shows current totals'
+  assert_not_exists "$TEST_STATE_DIR/history.json" 'scheduled preview cannot enter apply history'
+  MAC_MAINTENANCE_CONFIG='' run_capture "$CLI" scheduled-report --notify
+  assert_eq "$CAPTURED_STATUS" 64 'scheduled reports require own config'
+  run_capture "$CLI" install-schedule --notify
+  assert_eq "$CAPTURED_STATUS" 64 'alerts require report mode'
+  run_capture "$CLI" install-schedule --report --notify --preview
+  assert_contains "$CAPTURED_STDOUT" 'scheduled-report --notify' 'schedule preview states the planned command'
+  run_capture "$INSTALLER" --prefix "$TEST_PREFIX" --launch-agents "$TEST_LAUNCH_AGENTS" --confirm
+  run_capture "$TEST_PREFIX/bin/mac-maintenance" install-schedule --report --notify --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'schedule needs an installed configuration independent of shell overrides'
+  mkdir -p "$TEST_PREFIX/etc"
+  cp "$TEST_CONFIG" "$TEST_PREFIX/etc/mac-maintenance.conf"
+  run_capture "$TEST_PREFIX/bin/mac-maintenance" install-schedule --report --notify --confirm
+  assert_eq "$CAPTURED_STATUS" 0 'installs opt-in schedule inside fixture'
+  local plist="$TEST_LAUNCH_AGENTS/com.foundationoperations.mac-maintenance.weekly.plist"
+  assert_contains "$(cat "$plist")" '<string>scheduled-report</string>' 'scheduled job selects report mode'
+  assert_contains "$(cat "$plist")" '<string>--notify</string>' 'opt-in installed as separate argument'
+  mock_command osascript <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+  printf '%s\n' 'FORMULAE=other' > "$TEST_CONFIG"
+  run_capture "$CLI" scheduled-report --notify
+  assert_eq "$CAPTURED_STATUS" 1 'notification failure reported'
+  run_capture "$CLI" report --scheduled --layer homebrew-formulae --json
+  assert_eq "$(jq -r '.[0].items[0].status' "$TEST_STDOUT")" unavailable 'alert failure preserves report'
+  mv "$TEST_STATE_DIR/scheduled.json" "$CASE_ROOT/previous.json"
+  ln -s "$CASE_ROOT/previous.json" "$TEST_STATE_DIR/scheduled.json"
+  run_capture "$CLI" scheduled-report
+  assert_eq "$CAPTURED_STATUS" 64 'scheduled write refuses symlink'
+  run_capture "$CLI" report --scheduled
+  assert_eq "$CAPTURED_STATUS" 1 'scheduled read refuses symlink'
+  if grep -q 'upgrade' "$TEST_CALLS"; then fail 'scheduled command mutated packages'; else pass 'schedule only previews'; fi
+}
+
 case_target_selection() {
   printf '%s\n' 'FORMULAE=jq shellcheck' 'NPM_GLOBALS=@scope/tool prettier' > "$TEST_CONFIG"
   mock_brew_for_jq
@@ -1961,6 +2152,11 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'interactive apply' case_interactive_apply
+run_case 'review drift' case_review_drift
+run_case 'bounded history' case_history
+run_case 'app store' case_app_store
+run_case 'scheduled reporting' case_scheduled_reporting
 run_case 'target selection' case_target_selection
 run_case 'focused preview' case_attention_preview
 run_case 'offline apply report' case_offline_report
@@ -2035,7 +2231,7 @@ run_case 'late uninstall failure recovery' case_late_uninstall_failure_preserves
 run_case 'manifest boundary validation' case_manifest_escape_rejected
 run_case 'bundled launchd preview behavior' case_bundled_plist_preview
 run_case 'installed launchd command behavior' case_installed_plist_executes_preview
-run_case 'four report-first layers' case_all_layer_previews
+run_case 'report-first layers' case_all_layer_previews
 run_case 'public CI isolation' case_public_ci_isolated
 
 finish_tests || exit 1

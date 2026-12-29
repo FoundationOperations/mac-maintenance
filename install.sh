@@ -52,6 +52,7 @@ done < "$SOURCE_LAYER_CATALOG"
 INSTALL_PATHS="
 $PREFIX/bin/mac-maintenance
 $PREFIX/share/mac-maintenance/lib/common.sh
+$PREFIX/share/mac-maintenance/lib/reports.sh
 $PREFIX/share/mac-maintenance/lib/layers.tsv
 $LAYER_INSTALL_PATHS
 $PREFIX/share/mac-maintenance/config/example.conf
@@ -397,6 +398,7 @@ trap 'interrupt_install 143' TERM
 
 install_file "$SOURCE_ROOT/bin/mac-maintenance" "$PREFIX/bin/mac-maintenance" 0755 || { rollback_install; exit 1; }
 install_file "$SOURCE_ROOT/lib/common.sh" "$PREFIX/share/mac-maintenance/lib/common.sh" 0644 || { rollback_install; exit 1; }
+install_file "$SOURCE_ROOT/lib/reports.sh" "$PREFIX/share/mac-maintenance/lib/reports.sh" 0644 || { rollback_install; exit 1; }
 install_file "$SOURCE_LAYER_CATALOG" "$PREFIX/share/mac-maintenance/lib/layers.tsv" 0644 || { rollback_install; exit 1; }
 while IFS="$(printf '\t')" read -r LAYER_NAME CONFIG_KEY LAYER_BASENAME; do
   if [ -z "$LAYER_NAME" ] || [ -z "$CONFIG_KEY" ] || [ -z "$LAYER_BASENAME" ]; then continue; fi

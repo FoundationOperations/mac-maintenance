@@ -44,7 +44,11 @@ for PACKAGE_NAME in $TARGETS; do
   INSTALLED_VERSION=${VERSION_ROW%%"$(printf '\t')"*}
   AVAILABLE_VERSION=${VERSION_ROW#*"$(printf '\t')"}
   ITEM_STATUS=$(mm_release_status "$LAYER_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION") || exit 1
-  if [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
+  BEFORE_VERSION=$INSTALLED_VERSION
+  if [ "$MODE" = apply ] && ! mm_review_matches "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION"; then
+    ITEM_STATUS=error
+    RESULT_STATUS=error
+  elif [ "$MODE" = apply ] && [ "$ITEM_STATUS" = outdated ]; then
     if npm install -g "$PACKAGE_NAME@$AVAILABLE_VERSION" >/dev/null; then
       INSTALLED_VERSION=$(npm_installed "$PACKAGE_NAME") || INSTALLED_VERSION=unavailable
       if [ "$INSTALLED_VERSION" = "$AVAILABLE_VERSION" ]; then
@@ -60,7 +64,7 @@ for PACKAGE_NAME in $TARGETS; do
   elif [ "$MODE" = apply ] && [ "$ITEM_STATUS" = not-installed ]; then
     ITEM_STATUS=skipped-not-installed
   fi
-  mm_item_add "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION" "$ITEM_STATUS" || exit 1
+  mm_item_add "$PACKAGE_NAME" "$INSTALLED_VERSION" "$AVAILABLE_VERSION" "$ITEM_STATUS" "$BEFORE_VERSION" || exit 1
 done
 
 mm_emit_result "$LAYER_NAME" "$MODE" "$LAYER_RISK" "$STARTED_AT" "$RESULT_STATUS"

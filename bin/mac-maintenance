@@ -16,6 +16,8 @@ fi
 
 # shellcheck source=lib/common.sh
 . "$TOOL_ROOT/lib/common.sh"
+# shellcheck source=lib/reports.sh
+. "$TOOL_ROOT/lib/reports.sh"
 
 STATE_DIR=${MAC_MAINTENANCE_STATE_DIR:-$HOME/Library/Application Support/mac-maintenance}
 SELECTED_PREFIX=${MAC_MAINTENANCE_INSTALL_PREFIX:-$INSTALL_PREFIX}
@@ -41,6 +43,8 @@ ACTIVE_RUNTIME_DIR=''
 ACTIVE_RUNTIME_PARENT=''
 ACTIVE_RUNTIME_IDENTITY=''
 LAYER_RESULT=''
+REVIEWED_ITEMS=''
+PREVIEW_RESULTS=''
 
 print_usage() {
   cat <<'USAGE'
@@ -48,9 +52,10 @@ Usage:
   mac-maintenance doctor
   mac-maintenance config [--json|--example]
   mac-maintenance preview [--layer NAME [--only PACKAGE]...] [--attention] [--summary] [--check]
-  mac-maintenance apply --layer NAME [--only PACKAGE]... --confirm
-  mac-maintenance report [--layer NAME] [--json]
-  mac-maintenance install-schedule [--preview|--confirm]
+  mac-maintenance apply --layer NAME [--only PACKAGE]... [--interactive] --confirm
+  mac-maintenance report [--history|--scheduled] [--layer NAME] [--json]
+  mac-maintenance scheduled-report [--notify]
+  mac-maintenance install-schedule [--report [--notify]] [--preview|--confirm]
   mac-maintenance uninstall [--preview|--confirm]
 USAGE
 }
@@ -61,7 +66,10 @@ show_help() {
 
 With no command, preview all layers as JSON. Preview never installs updates.
   config      Validate and list targets offline. --example prints a starter file.
-  report      Read the latest saved apply result per layer offline.
+  report      Read saved applies, --history (last 30) or --scheduled offline.
+  --interactive  Review numbered candidates. Type APPLY after selection.
+  --report    Save a weekly check. Add --notify for local alerts.
+  app-store   Preview only. Use the App Store to update configured IDs.
   --only      Select one configured name in --layer. Repeat for more names.
   --attention Show only outdated and unavailable packages in a preview.
   --summary   Show package versions and totals as text instead of JSON.
@@ -102,52 +110,34 @@ select_packages() {
   ' --args -- "$@" <<< "$CONFIG_PLAN") || return $?
 }
 
-# Only read known result paths. Validate everything before printing any part
-# of the report, and do not consult the current package configuration.
-report_results() {
-  local layer_list=$1 json=$2 layer path record records=''
-  if [ -n "$layer_list" ]; then
-    validate_layer "$layer_list"
-  else
-    layer_list=$(all_layers) || return 1
+# Only the confirmed subset reaches apply. Keep stdout reserved for the result.
+review_selection() {
+  local layer=$1 choices input picked answer
+  local -a names
+  run_layer "$layer" preview || return $?
+  choices=$(jq -ce '[.items[] | select(.status == "outdated")]' <<< "$LAYER_RESULT") || return 1
+  if [ "$choices" = '[]' ]; then
+    printf '%s\n' 'No outdated packages to approve. Check preview --attention for unavailable metadata.' >&2
+    exit 0
   fi
-  for layer in $layer_list; do
-    path="$STATE_DIR/results/$layer.json"
-    if ! mm_path_below_root_has_no_symlinks "$STATE_DIR" "$path"; then
-      printf 'mac-maintenance: unsafe result path for %s\n' "$layer" >&2
-      return 1
-    fi
-    [ -e "$path" ] || continue
-    if [ ! -f "$path" ] || ! record=$(jq -ecs --arg layer "$layer" '
-      def timestamp: type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z");
-      select(length == 1) | .[0] |
-      select(.layer == $layer and .mode == "apply" and .risk == "explicit-confirmation" and
-        (.status == "ok" or .status == "error") and
-        (.started_at | timestamp) and (.finished_at | timestamp) and
-        (.items | type == "array") and all(.items[];
-          (.name | type == "string") and (.installed | type == "string") and
-          (.available | type == "string") and
-          (.status as $s | ["applied", "current", "skipped-not-installed", "unavailable",
-            "ahead", "outdated", "error", "not-installed"] | index($s) != null)))
-    ' < "$path" 2>/dev/null); then
-      printf 'mac-maintenance: invalid saved result for %s\n' "$layer" >&2
-      return 1
-    fi
-    records="$records$record
-"
-  done
-  if [ "$json" = 1 ]; then
-    printf '%s' "$records" | jq -s .
-  elif [ -z "$records" ]; then
-    printf '%s\n' 'No saved apply results.'
-  else
-    printf '%s' "$records" | jq -sr '
-      def display: @json | .[1:-1];
-      "Last apply per layer · saved results",
-      (sort_by(.finished_at) | reverse[] |
-        "", "\(.layer)  \(.status)  \(.finished_at)",
-        (.items[] | "  \(.status | display)  \(.name | display)  \(.installed | display)"))'
-  fi
+  jq -r 'def safe: @json | .[1:-1];
+    to_entries[] | "  \(.key + 1). \(.value.name | safe)  \(.value.installed | safe) -> \(.value.available | safe)"
+  ' <<< "$choices" >&2 || return 1
+  printf 'Select numbers separated by spaces (Enter cancels): ' >&2
+  IFS=$' \t' read -r input || input=''
+  if [ -z "$input" ]; then printf 'Cancelled.\n' >&2; exit 0; fi
+  picked=$(jq -ce --arg selection "$input" '
+    . as $choices | ($selection | [scan("[^ \\t]+")]) as $keys |
+    select(($keys|length) > 0 and ($keys|length) == ($keys|unique|length)) |
+    select(all($keys[]; test("\\A[1-9][0-9]*\\z") and (tonumber <= ($choices|length)))) |
+    [$keys[] | $choices[tonumber - 1]]
+  ' <<< "$choices") || mm_die_usage 'choose each listed number at most once'
+  IFS=' ' read -r -a names <<< "$(jq -r 'map(.name) | join(" ")' <<< "$picked")"
+  select_packages "$layer" "${names[@]}" || return $?
+  printf 'Update %s in %s? Type APPLY to proceed: ' "${names[*]}" "$layer" >&2
+  IFS= read -r answer || answer=''
+  if [ "$answer" != APPLY ]; then printf 'Cancelled.\n' >&2; exit 0; fi
+  REVIEWED_ITEMS=$picked
 }
 
 inspect_config() {
@@ -190,7 +180,7 @@ doctor() {
     esac
   fi
   printf 'Bash: %s\n' "$BASH_VERSION"
-  for tool in jq brew node npm uv curl; do
+  for tool in jq brew node npm uv curl mas osascript; do
     if ! executable=$(type -P "$tool"); then
       printf '%s: missing\n' "$tool"
       continue
@@ -385,6 +375,7 @@ run_layer() {
   }
   case $- in *m*) monitor_was_enabled=1 ;; esac
   set -m
+  MM_APPROVED_ITEMS=$REVIEWED_ITEMS \
   MAC_MAINTENANCE_CONFIG=$snapshot \
   TMPDIR="$runtime_dir/provider-tmp" \
   NODE_COMPILE_CACHE="$runtime_dir/node-compile-cache" \
@@ -463,7 +454,7 @@ render_preview() {
   fi
 }
 
-preview_layers() {
+collect_previews() {
   local selected_layer=${1:-}
   local all_results=''
   local layer_list
@@ -488,7 +479,7 @@ $LAYER_RESULT"
       all_results=$LAYER_RESULT
     fi
   done
-  render_preview "$all_results"
+  PREVIEW_RESULTS=$all_results
 }
 
 write_apply_result() {
@@ -603,12 +594,23 @@ install_schedule() {
   local manifest
   local parent_identity
   local original_directory
+  local job=preview extra=''
+  if [ "$SCHEDULE_REPORT" = 1 ]; then job=scheduled-report; fi
+  if [ "$SCHEDULE_NOTIFY" = 1 ]; then extra='<string>--notify</string>'; fi
   validate_schedule_paths
   destination=$(schedule_destination)
   destination_name=${destination##*/}
   if [ "$confirmed" != 1 ]; then
     printf 'would install schedule: %s\n' "$destination"
+    printf 'weekly command: %s%s\n' "$job" "${extra:+ --notify}"
     return 0
+  fi
+  if [ "$SCHEDULE_REPORT" = 1 ]; then
+    # A login agent cannot rely on a caller’s transient shell override.
+    local installed_config="$SELECTED_PREFIX/etc/mac-maintenance.conf"
+    [ -f "$installed_config" ] && [ ! "$installed_config" -ef "$EXAMPLE_FILE" ] ||
+      mm_die_usage 'create etc/mac-maintenance.conf under the installed prefix before scheduling reports'
+    mm_config_plan "$installed_config" prefix >/dev/null || return $?
   fi
   [ ! -e "$destination" ] || mm_die_usage "refusing to overwrite existing schedule: $destination"
   [ -f "$template" ] || {
@@ -626,7 +628,8 @@ install_schedule() {
   [ "$(mm_directory_identity .)" = "$parent_identity" ] || { cd "$original_directory" || return 1; return 1; }
   temporary=$(mm_secure_temp_file . "$destination_name") || { cd "$original_directory" || return 1; return 1; }
   temporary_name=${temporary#./}
-  sed "s|__MAC_MAINTENANCE_BIN__|$SELECTED_PREFIX/bin/mac-maintenance|g" "$template" > "$temporary_name" || {
+  sed -e "s|__MAC_MAINTENANCE_BIN__|$SELECTED_PREFIX/bin/mac-maintenance|g" \
+    -e "s|<string>preview</string>|<string>$job</string>$extra|" "$template" > "$temporary_name" || {
     rm -f -- "$temporary_name"
     cd "$original_directory" || return 1
     return 1
@@ -832,7 +835,7 @@ case $COMMAND in
     show_help
     exit $?
     ;;
-  config|doctor|report|preview|apply|install-schedule|uninstall)
+  config|doctor|report|scheduled-report|preview|apply|install-schedule|uninstall)
     if [ $# -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
       show_help
       exit $?
@@ -853,7 +856,16 @@ case $COMMAND in
     [ $# -eq 0 ] || usage
     doctor
     ;;
+  scheduled-report)
+    [ $# -le 1 ] || usage
+    case ${1:-} in
+      '') scheduled_report 0 ;;
+      --notify) scheduled_report 1 ;;
+      *) usage ;;
+    esac
+    ;;
   report)
+    REPORT_KIND=latest
     REPORT_LAYER=''
     REPORT_JSON=0
     while [ $# -gt 0 ]; do
@@ -863,6 +875,11 @@ case $COMMAND in
           REPORT_LAYER=$2
           shift 2
           ;;
+        --history|--scheduled)
+          [ "$REPORT_KIND" = latest ] || usage
+          REPORT_KIND=${1#--}
+          shift
+          ;;
         --json)
           [ "$REPORT_JSON" = 0 ] || usage
           REPORT_JSON=1
@@ -871,7 +888,7 @@ case $COMMAND in
         *) usage ;;
       esac
     done
-    report_results "$REPORT_LAYER" "$REPORT_JSON"
+    report_results "$REPORT_LAYER" "$REPORT_JSON" "$REPORT_KIND"
     ;;
   preview|apply)
     PREVIEW_SUMMARY=0
@@ -879,6 +896,7 @@ case $COMMAND in
     PREVIEW_ATTENTION=0
     SELECTED_LAYER=''
     APPLY_CONFIRMED=0
+    INTERACTIVE=0
     ONLY_COUNT=0
     ONLY_NAMES=()
     while [ $# -gt 0 ]; do
@@ -910,6 +928,11 @@ case $COMMAND in
           ONLY_COUNT=$((ONLY_COUNT + 1))
           shift 2
           ;;
+        --interactive)
+          [ "$COMMAND" = apply ] && [ "$INTERACTIVE" = 0 ] || usage
+          INTERACTIVE=1
+          shift
+          ;;
         --confirm)
           [ "$COMMAND" = apply ] && [ "$APPLY_CONFIRMED" = 0 ] || usage
           APPLY_CONFIRMED=1
@@ -921,6 +944,7 @@ case $COMMAND in
     [ -z "$SELECTED_LAYER" ] || validate_layer "$SELECTED_LAYER"
     if [ "$COMMAND" = apply ]; then
       [ -n "$SELECTED_LAYER" ] && [ "$APPLY_CONFIRMED" = 1 ] || usage
+      [ "$SELECTED_LAYER" != app-store ] || mm_die_usage 'App Store updates require privileges. Use the App Store to update.'
       [ "$CONFIG_SOURCE" != example ] || mm_die_usage 'apply requires an explicit existing configuration file'
     fi
     load_config || exit $?
@@ -929,14 +953,17 @@ case $COMMAND in
     fi
     if [ "$COMMAND" = preview ]; then
       acquire_lock
-      preview_layers "$SELECTED_LAYER"
+      collect_previews "$SELECTED_LAYER" || exit $?
+      render_preview "$PREVIEW_RESULTS"
       exit $?
     fi
     APPLY_LAYER=$SELECTED_LAYER
     jq -e --arg layer "$APPLY_LAYER" 'any(.layers[]; .layer == $layer and (.targets | length > 0))' \
       <<< "$CONFIG_PLAN" >/dev/null || mm_die_usage "no explicit targets configured for $APPLY_LAYER"
     acquire_lock
+    if [ "$INTERACTIVE" = 1 ]; then review_selection "$APPLY_LAYER" || exit $?; fi
     validate_apply_result_path "$APPLY_LAYER"
+    HISTORY=$(read_records "$STATE_DIR/history.json" history) || exit 1
     run_layer "$APPLY_LAYER" apply || exit $?
     APPLY_RESULT=$LAYER_RESULT
     printf '%s\n' "$APPLY_RESULT" | jq -e . >/dev/null 2>&1 || {
@@ -944,17 +971,29 @@ case $COMMAND in
       exit 1
     }
     write_apply_result "$APPLY_LAYER" "$APPLY_RESULT" || exit 1
+    save_history "$APPLY_RESULT" "$HISTORY" || exit 1
     printf '%s\n' "$APPLY_RESULT"
     [ "$(printf '%s\n' "$APPLY_RESULT" | jq -r '.status')" != error ] || exit 1
     ;;
   install-schedule)
     SCHEDULE_CONFIRMED=0
-    [ $# -le 1 ] || usage
-    case ${1:-} in
-      ''|--preview) ;;
-      --confirm) SCHEDULE_CONFIRMED=1 ;;
-      *) usage ;;
-    esac
+    SCHEDULE_CHOICE=''
+    SCHEDULE_REPORT=0
+    SCHEDULE_NOTIFY=0
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --preview|--confirm)
+          [ -z "$SCHEDULE_CHOICE" ] || usage
+          SCHEDULE_CHOICE=$1
+          [ "$1" != --confirm ] || SCHEDULE_CONFIRMED=1
+          ;;
+        --report) [ "$SCHEDULE_REPORT" = 0 ] || usage; SCHEDULE_REPORT=1 ;;
+        --notify) [ "$SCHEDULE_NOTIFY" = 0 ] || usage; SCHEDULE_NOTIFY=1 ;;
+        *) usage ;;
+      esac
+      shift
+    done
+    [ "$SCHEDULE_NOTIFY" = 0 ] || [ "$SCHEDULE_REPORT" = 1 ] || usage
     install_schedule "$SCHEDULE_CONFIRMED"
     ;;
   uninstall)
