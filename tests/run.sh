@@ -36,6 +36,56 @@ esac
 MOCK
 }
 
+case_preview_options() {
+  write_formula_config
+  mock_brew_for_jq
+  mkdir "$MAC_MAINTENANCE_LOCK_DIR"
+  run_capture "$CLI" --help
+  assert_eq "$CAPTURED_STATUS" 0 'help works without a lock'
+  assert_contains "$CAPTURED_STDOUT" 'homebrew-formulae' 'help lists catalog'
+  assert_contains "$CAPTURED_STDOUT" 'FORMULAE' 'help maps configuration keys'
+  run_capture "$CLI" preview --layer ''
+  assert_eq "$CAPTURED_STATUS" 64 'empty layer cannot expand to all layers'
+  run_capture "$CLI" preview --summary --summary
+  assert_eq "$CAPTURED_STATUS" 64 'reject duplicate summary'
+  run_capture "$CLI" preview --check --check
+  assert_eq "$CAPTURED_STATUS" 64 'reject duplicate check'
+  run_capture "$CLI" apply --layer homebrew-formulae --confirm --check
+  assert_eq "$CAPTURED_STATUS" 64 'check is preview-only'
+  rmdir "$MAC_MAINTENANCE_LOCK_DIR"
+  run_capture "$CLI" preview --summary
+  assert_eq "$CAPTURED_STATUS" 0 'summary keeps ordinary preview status'
+  assert_contains "$CAPTURED_STDOUT" 'jq  1.7.0 -> 1.7.1' 'summary shows version change'
+  assert_contains "$CAPTURED_STDOUT" '1 outdated' 'summary counts updates'
+  assert_contains "$CAPTURED_STDOUT" 'uv-tools' 'summary includes empty layers'
+  run_capture "$CLI" preview --check --layer homebrew-formulae
+  assert_eq "$CAPTURED_STATUS" 2 'check signals available updates'
+  assert_stdout_json 'check preserves JSON'
+  : > "$TEST_CALLS.upgraded"
+  run_capture "$CLI" preview --layer homebrew-formulae --summary --check
+  assert_eq "$CAPTURED_STATUS" 0 'current check succeeds'
+  assert_contains "$CAPTURED_STDOUT" '1 current' 'summary counts current items'
+  run_capture "$CLI" preview --layer uv-tools --summary --check
+  assert_eq "$CAPTURED_STATUS" 0 'empty selection succeeds'
+  assert_contains "$CAPTURED_STDOUT" 'no targets configured' 'empty selection is explicit'
+  MAC_MAINTENANCE_CONFIG="$CASE_ROOT/missing.conf" run_capture "$CLI" preview --check
+  assert_eq "$CAPTURED_STATUS" 64 'missing check config cannot pass as empty'
+  MAC_MAINTENANCE_CONFIG='' run_capture "$CLI" preview --summary --layer homebrew-casks
+  assert_contains "$CAPTURED_STDOUT" 'example' 'summary identifies bundled example'
+  printf '%s\n' 'NPM_GLOBALS=prettier' >> "$TEST_CONFIG"
+  mock_command npm <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+  mv "$TEST_CALLS.upgraded" "$CASE_ROOT/previous"
+  run_capture "$CLI" preview --check --summary
+  assert_contains "$CAPTURED_STDOUT" '1 outdated' 'incomplete check retains known updates'
+  assert_eq "$CAPTURED_STATUS" 3 'incomplete metadata has distinct status'
+  assert_contains "$CAPTURED_STDOUT" '1 unavailable' 'summary surfaces incomplete results'
+  assert_not_exists "$TEST_STATE_DIR" 'report modes write no state'
+  assert_not_exists "$MAC_MAINTENANCE_LOCK_DIR" 'check releases lock on nonzero exit'
+}
+
 case_no_args_preview() {
   write_formula_config
   mock_brew_for_jq
@@ -223,6 +273,9 @@ MOCK
   assert_eq "$CAPTURED_STATUS" 0 'missing formula preview exits zero'
   assert_eq "$(printf '%s\n' "$CAPTURED_STDOUT" | jq -r '.items[0].available')" 2.4.1_2 'missing formula preview reports revision-aware metadata'
   assert_eq "$(printf '%s\n' "$CAPTURED_STDOUT" | jq -r '.items[0].status')" not-installed 'missing formula is distinguished from unavailable metadata'
+  run_capture "$CLI" preview --summary --check --layer homebrew-formulae
+  assert_eq "$CAPTURED_STATUS" 0 'missing package is not an update'
+  assert_contains "$CAPTURED_STDOUT" '1 not installed' 'missing package counted separately'
   run_capture "$CLI" apply --layer homebrew-formulae --confirm
   assert_eq "$CAPTURED_STATUS" 0 'missing formula apply exits zero without installation'
   assert_eq "$(printf '%s\n' "$CAPTURED_STDOUT" | jq -r '.items[0].status')" skipped-not-installed 'missing formula apply is skipped'
@@ -1634,6 +1687,7 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'preview options' case_preview_options
 run_case 'default preview safety' case_no_args_preview
 run_case 'preview lock-path safety' case_preview_missing_lock_parent
 run_case 'explicit preview safety' case_preview_never_apply
