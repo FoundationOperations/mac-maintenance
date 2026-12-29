@@ -22,6 +22,26 @@ Actual maintenance is deliberately narrow. `apply` requires one named layer,
 an explicit `--confirm`, and at least one validated package name in the user
 configuration. The tool never issues an unbounded global upgrade.
 
+## Walkthrough · An available update
+
+The [test harness](tests/run.sh) simulates Homebrew with a single configured
+formula, `jq`. This is the first item from that fixture's preview, with
+fictional package state:
+
+```json
+{
+  "name": "jq",
+  "installed": "1.7.0",
+  "available": "1.7.1",
+  "status": "outdated"
+}
+```
+
+An `ok` result for the layer means the preview ran successfully. The item
+can still be `outdated`. To see this distinction without touching a real
+package manager, run `/bin/bash tests/run.sh` from the checkout. The preview
+test checks the mock's call log for an unexpected upgrade.
+
 ## Safety contract
 
 - No command means `preview`; previews do not modify packages, schedules, or
@@ -48,7 +68,8 @@ configuration. The tool never issues an unbounded global upgrade.
 
 The v1 supported workstation target is macOS 14 Sonoma with the system Bash
 3.2, `jq`, and whichever package tools the selected layers use: Homebrew, npm,
-or uv. Newer and older macOS releases are currently unverified and unsupported.
+or uv. CI exercises the hermetic tests on macOS 15 with system Bash 3.2.
+That check does not extend workstation support to other releases.
 CI also uses `ubuntu-latest` as a hermetic shell-test environment; Linux is not
 a supported workstation target.
 
