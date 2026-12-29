@@ -39,14 +39,34 @@ ACTIVE_RUNTIME_PARENT=''
 ACTIVE_RUNTIME_IDENTITY=''
 LAYER_RESULT=''
 
-usage() {
-  cat >&2 <<'USAGE'
+print_usage() {
+  cat <<'USAGE'
 Usage:
-  mac-maintenance preview [--layer NAME]
+  mac-maintenance preview [--layer NAME] [--summary] [--check]
   mac-maintenance apply --layer NAME --confirm
   mac-maintenance install-schedule [--preview|--confirm]
   mac-maintenance uninstall [--preview|--confirm]
 USAGE
+}
+
+show_help() {
+  print_usage
+  cat <<'HELP'
+
+With no command, preview all layers as JSON. Preview never installs updates.
+  --summary   Show package versions and totals as text instead of JSON.
+  --check     Exit 0 for no updates, 2 for outdated, 3 for unavailable
+              metadata (takes precedence). Missing packages are skipped.
+
+Layers               Configuration key
+HELP
+  mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" || return 1
+  awk -F "$(printf '\t')" '{printf "  %-19s%s\n", $1, $2}' "$MM_LAYER_CATALOG" || return 1
+  printf '\n%s\n' 'Example: mac-maintenance preview --summary --layer homebrew-formulae'
+}
+
+usage() {
+  print_usage >&2
   exit 64
 }
 
@@ -242,36 +262,70 @@ run_layer() {
   return "$layer_status"
 }
 
+# Consume the same layer objects for both formats. Never query providers twice.
+render_preview() {
+  local results=$1
+  local check_status
+  if [ "$PREVIEW_SUMMARY" = 1 ]; then
+    if [ "$CONFIG_EXPLICIT" = 0 ]; then
+      printf '%s\n' 'Using bundled example targets (preview only).'
+    fi
+    printf '%s\n' "$results" | jq -sr '
+      def count_status($s): map(select(.status == $s)) | length;
+      def display: @json | .[1:-1];
+      def versions:
+        if .status == "outdated" then "\(.installed | display) -> \(.available | display)"
+        elif .installed == "not-installed" or .installed == "unavailable" then ""
+        else (.installed | display) end;
+      [.[].items[]] as $items |
+      "Preview · no changes",
+      (.[] | if (.items | length) == 0 then "\(.layer)  (no targets configured)"
+       else .layer, (.items[] | "  \(.status)  \(.name | display)" +
+         (versions | if . == "" then "" else "  " + . end)) end),
+      "",
+      ($items | "\(count_status("outdated")) outdated · \(count_status("current")) current · \(count_status("not-installed")) not installed · \(count_status("unavailable")) unavailable")
+    ' || return 1
+  elif [ -n "$PREVIEW_LAYER" ]; then
+    printf '%s\n' "$results" | jq -e . || return 1
+  else
+    printf '%s\n' "$results" | jq -s . || return 1
+  fi
+  if [ "$PREVIEW_CHECK" = 1 ]; then
+    check_status=$(printf '%s\n' "$results" | jq -sr '
+      if any(.[].items[]; .status == "unavailable") then 3
+      elif any(.[].items[]; .status == "outdated") then 2
+      else 0 end
+    ') || return 1
+    return "$check_status"
+  fi
+}
+
 preview_layers() {
   local selected_layer=${1:-}
-  local layer_result
   local all_results=''
   local layer_list
   if [ -n "$selected_layer" ]; then
-    run_layer "$selected_layer" preview || return
-    layer_result=$LAYER_RESULT
-    printf '%s\n' "$layer_result" | jq -e .
-    return
+    layer_list=$selected_layer
+  else
+    layer_list=$(all_layers) || {
+      printf 'mac-maintenance: layer catalog is missing or unreadable: %s\n' "$MM_LAYER_CATALOG" >&2
+      return 1
+    }
   fi
-  layer_list=$(all_layers) || {
-    printf 'mac-maintenance: layer catalog is missing or unreadable: %s\n' "$MM_LAYER_CATALOG" >&2
-    return 1
-  }
   [ -n "$layer_list" ] || {
     printf 'mac-maintenance: layer catalog is empty: %s\n' "$MM_LAYER_CATALOG" >&2
     return 1
   }
   for selected_layer in $layer_list; do
     run_layer "$selected_layer" preview || return
-    layer_result=$LAYER_RESULT
     if [ -n "$all_results" ]; then
       all_results="$all_results
-$layer_result"
+$LAYER_RESULT"
     else
-      all_results=$layer_result
+      all_results=$LAYER_RESULT
     fi
   done
-  printf '%s\n' "$all_results" | jq -s .
+  render_preview "$all_results"
 }
 
 write_apply_result() {
@@ -610,13 +664,38 @@ COMMAND=${1:-preview}
 [ $# -gt 0 ] && shift
 
 case $COMMAND in
+  -h|--help|help)
+    [ $# -eq 0 ] || usage
+    show_help
+    exit $?
+    ;;
+  preview|apply|install-schedule|uninstall)
+    if [ $# -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
+      show_help
+      exit $?
+    fi
+    ;;
+esac
+
+case $COMMAND in
   preview)
+    PREVIEW_SUMMARY=0
+    PREVIEW_CHECK=0
     PREVIEW_LAYER=''
     while [ $# -gt 0 ]; do
       case $1 in
+        --summary)
+          [ "$PREVIEW_SUMMARY" = 0 ] || usage
+          PREVIEW_SUMMARY=1
+          shift
+          ;;
+        --check)
+          [ "$PREVIEW_CHECK" = 0 ] || usage
+          PREVIEW_CHECK=1
+          shift
+          ;;
         --layer)
-          [ $# -ge 2 ] || usage
-          [ -z "$PREVIEW_LAYER" ] || usage
+          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$PREVIEW_LAYER" ] || usage
           PREVIEW_LAYER=$2
           shift 2
           ;;
@@ -624,6 +703,9 @@ case $COMMAND in
       esac
     done
     [ -z "$PREVIEW_LAYER" ] || validate_layer "$PREVIEW_LAYER"
+    if [ "$PREVIEW_CHECK" = 1 ] || [ "$PREVIEW_SUMMARY" = 1 ]; then
+      [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ] || mm_die_usage 'preview requires a readable configuration file for --summary or --check'
+    fi
     acquire_lock
     preview_layers "$PREVIEW_LAYER"
     ;;

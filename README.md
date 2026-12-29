@@ -5,42 +5,66 @@ reporting and applying selected macOS developer-tool updates. It is a new
 public edition of an internally used tool; it is not a mirror of the private
 repository or its history.
 
-The default command is a non-mutating preview. A concise single-layer run is:
+Check Homebrew formulae and casks, global npm packages, and uv tools in one
+pass. Only named packages are checked. With no configuration, preview uses
+[example targets](config/example.conf). Applying changes requires your own
+configuration, one layer, and explicit confirmation.
+
+## First preview
+
+From a checkout, run `bin/mac-maintenance --help` to see the layers and their
+configuration keys without contacting any package manager. For a single check,
+create a text file named `maintenance.conf` containing `FORMULAE=jq`, then run
+the command below. This example uses fictional versions from the
+[test harness](tests/run.sh).
 
 ```console
-$ MAC_MAINTENANCE_CONFIG=/dev/null mac-maintenance preview --layer homebrew-formulae | jq '{layer, mode, risk, status, items}'
+$ MAC_MAINTENANCE_CONFIG=./maintenance.conf bin/mac-maintenance preview --layer homebrew-formulae --summary
+Preview · no changes
+homebrew-formulae
+  outdated  jq  1.7.0 -> 1.7.1
+
+1 outdated · 0 current · 0 not installed · 0 unavailable
+```
+
+Omit `--layer homebrew-formulae` to see all layers. Empty layers are labeled.
+Omit `--summary` for the default JSON, an object for one layer or an array
+for all layers. Running without arguments is equivalent to `preview`.
+
+```console
+$ MAC_MAINTENANCE_CONFIG=./maintenance.conf bin/mac-maintenance preview --layer homebrew-formulae | jq '{status, items}'
 {
-  "layer": "homebrew-formulae",
-  "mode": "preview",
-  "risk": "explicit-confirmation",
   "status": "ok",
-  "items": []
+  "items": [
+    {
+      "name": "jq",
+      "installed": "1.7.0",
+      "available": "1.7.1",
+      "status": "outdated"
+    }
+  ]
 }
 ```
 
-Actual maintenance is deliberately narrow. `apply` requires one named layer,
-an explicit `--confirm`, and at least one validated package name in the user
-configuration. The tool never issues an unbounded global upgrade.
+## Check from a script
 
-## Walkthrough · An available update
+Layer status `ok` means the preview ran. To make the exit code reflect package
+status too, add `preview --check`. It keeps the same output and works with
+`--summary`. Set `MAC_MAINTENANCE_CONFIG` explicitly in automation to avoid
+checking the bundled example.
 
-The [test harness](tests/run.sh) simulates Homebrew with a single configured
-formula, `jq`. This is the first item from that fixture's preview, with
-fictional package state:
+| Exit | Meaning with `preview --check` |
+| --- | --- |
+| 0 | No updates found. Missing packages and empty target lists are skipped. |
+| 2 | At least one configured package is outdated. |
+| 3 | Some metadata is unavailable. Review the report for any known updates too. |
+| 64 | Invalid arguments, invalid targets, or a missing or unreadable configuration file. |
+| 75 | Another process holds the lock. |
 
-```json
-{
-  "name": "jq",
-  "installed": "1.7.0",
-  "available": "1.7.1",
-  "status": "outdated"
-}
-```
-
-An `ok` result for the layer means the preview ran successfully. The item
-can still be `outdated`. To see this distinction without touching a real
-package manager, run `/bin/bash tests/run.sh` from the checkout. The preview
-test checks the mock's call log for an unexpected upgrade.
+Treat other nonzero exits as execution failures. Both new options require a
+readable regular configuration file. Neither adds provider requests or saves a
+report. To try the fixture without contacting a package manager, run
+`/bin/bash tests/run.sh`.
 
 ## Safety contract
 
