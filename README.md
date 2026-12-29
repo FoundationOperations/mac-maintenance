@@ -1,14 +1,14 @@
-# mac-maintenance
+# Mac Maintenance
 
-`mac-maintenance` is a preview-first, configuration-bounded toolkit for
-reporting and applying selected macOS developer-tool updates. It is a new
-public edition of an internally used tool; it is not a mirror of the private
-repository or its history.
+[![Tests](https://github.com/FoundationOperations/mac-maintenance/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/FoundationOperations/mac-maintenance/actions/workflows/test.yml)
+[Latest release](https://github.com/FoundationOperations/mac-maintenance/releases/latest) · [Install](#install) · [Upgrade from v1.0.0](#upgrade-from-v100) · [Safety](#safety-contract) · [MIT license](LICENSE)
 
-Check Homebrew formulae and casks, global npm packages, uv tools and Mac
-App Store apps in one pass. Only named packages are checked. With no configuration, preview uses
-[example targets](config/example.conf). Applying changes requires your own
-configuration, one layer, and explicit confirmation.
+Check for updates to Homebrew formulae and casks, global npm packages, uv
+tools and Mac App Store apps from one macOS terminal command. You choose
+the packages in a text file. The default command previews changes.
+
+To update packages, select one layer and confirm. App Store checks are
+read-only. Weekly reports and local notifications are optional.
 
 | Goal | Command after installation |
 | --- | --- |
@@ -22,7 +22,11 @@ configuration, one layer, and explicit confirmation.
 
 ## Start offline
 
-Run these from the checkout with `jq` on your PATH. They work offline.
+Download and extract the source archive from the
+[latest GitHub release](https://github.com/FoundationOperations/mac-maintenance/releases/latest).
+Open Terminal in the extracted folder. You can try the CLI before installing it.
+
+These commands require `jq` on your PATH and work offline.
 After installation, use `mac-maintenance` in place of `bin/mac-maintenance`.
 
 ```bash
@@ -240,10 +244,12 @@ and save no report. To try the fixture without contacting a package manager, run
 - `apply` also requires an explicit existing configuration file from
   `MAC_MAINTENANCE_CONFIG` or the installed prefix; it never applies from the
   bundled example configuration.
-- Missing, empty, wildcard, or syntactically invalid target sets are rejected.
+- Empty layers are allowed in preview. Apply rejects empty selections.
+  Wildcards and malformed targets are invalid in both modes.
 - An already-running process causes the second process to exit with status 75
   before a layer runs.
-- Unknown layers and invalid usage exit with status 64 before lock acquisition.
+- Invalid arguments exit 64. Retry selection reads the latest result under
+  the lock and can also exit 64 when there are no eligible targets.
 - Apply results are validated JSON and are atomically replaced under the state
   directory.
 - Schedule installation and uninstall default to previews.
@@ -302,6 +308,26 @@ discover packages outside the explicit configuration. It has no telemetry and
 does not transmit analytics. Package CLIs still contact their normal upstream
 registries when queried.
 
+## Upgrade from v1.0.0
+
+The installer refuses to overwrite managed files. Keep a copy of your
+configuration and note any custom prefix or schedule. From the extracted
+new release, check your existing file offline before removing the old CLI.
+These commands assume an existing configuration under `$HOME/.local`.
+
+```bash
+MAC_MAINTENANCE_CONFIG="$HOME/.local/etc/mac-maintenance.conf" bin/mac-maintenance config
+"$HOME/.local/bin/mac-maintenance" uninstall --preview
+```
+
+Resolve [configuration errors](#configuration-rules) first. Unknown keys,
+duplicates and malformed entries now exit 64. Review the listed paths, then
+run `"$HOME/.local/bin/mac-maintenance" uninstall --confirm` using the old
+installation. Follow [Install](#install) below and check the result with
+`"$HOME/.local/bin/mac-maintenance" config`. Recreate any desired schedule
+separately. Scripts reading a full preview should select layers by name,
+since the array now includes `app-store`.
+
 ## Install
 
 Review the plan first. Both the prefix and LaunchAgents directory must be
@@ -312,7 +338,8 @@ absolute user-selected paths.
 ./install.sh --prefix "$HOME/.local" --confirm
 ```
 
-The confirmed base install writes only below the selected prefix. Schedule
+Use `"$HOME/.local/bin/mac-maintenance"` if `$HOME/.local/bin` is outside
+your PATH. The confirmed base install writes only below the selected prefix. Schedule
 installation is a separate confirmation and writes only this one user
 LaunchAgent path:
 
@@ -400,17 +427,7 @@ to validate edits without contacting providers or taking the run lock.
   temporary directory, removed with the other layer files. Edits during the
   run take effect on the next invocation.
 
-## Use
-
-```bash
-mac-maintenance preview
-mac-maintenance preview --layer npm-globals
-mac-maintenance apply --layer npm-globals --confirm
-mac-maintenance install-schedule --preview
-mac-maintenance install-schedule --confirm
-mac-maintenance uninstall --preview
-mac-maintenance uninstall --confirm
-```
+## How providers verify updates
 
 The four writable layers cover Homebrew formulae and casks, global npm
 packages and uv tools. The fifth layer previews App Store apps. Apply
@@ -527,5 +544,5 @@ does not overstate how that earlier work was produced. No private
 configuration, data, logs, launch agents, cleanup behavior, infrastructure
 assumptions, or repository history is included.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and
+See [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and
 [SUPPORT.md](SUPPORT.md) for project policies.

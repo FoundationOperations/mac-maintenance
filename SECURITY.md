@@ -26,8 +26,12 @@ removal.
 
 ## Trust boundaries
 
-Homebrew, npm, uv, PyPI, and their package metadata are external systems. This
-tool does not verify the trustworthiness of a selected package or registry
+Homebrew, npm, uv, PyPI, mas and Apple’s App Store catalog are external
+dependencies. Optional App Store previews query configured numeric IDs.
+Local notifications show counts. Saved reports can contain package names,
+IDs and versions, so review them before sharing.
+
+This tool does not verify the trustworthiness of a selected package or registry
 response. Review configuration changes and package release notes before using
 `apply`. Preview output is a report, not a supply-chain assurance.
 
