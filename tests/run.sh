@@ -36,6 +36,80 @@ esac
 MOCK
 }
 
+case_exclusions() {
+  printf '%s\n' 'FORMULAE=jq shellcheck bats' > "$TEST_CONFIG"
+  mock_brew_for_jq
+  run_capture "$CLI" preview --exclude jq
+  assert_eq "$CAPTURED_STATUS" 64 'exclusions need a layer'
+  run_capture "$CLI" apply --layer homebrew-formulae --exclude unknown --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'unknown exclusion blocks apply'
+  run_capture "$CLI" preview --layer homebrew-formulae --exclude jq --exclude jq
+  assert_eq "$CAPTURED_STATUS" 64 'duplicate exclusion rejected'
+  run_capture "$CLI" preview --layer homebrew-formulae --exclude jq --only bats
+  assert_eq "$CAPTURED_STATUS" 64 'conflicting selectors rejected'
+  run_capture "$CLI" apply --layer homebrew-formulae --exclude jq --exclude shellcheck --exclude bats --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'cannot accidentally apply everything when nothing remains'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'invalid exclusions never reach provider'
+  run_capture "$CLI" preview --layer homebrew-formulae --exclude shellcheck --exclude bats --summary --check
+  assert_eq "$CAPTURED_STATUS" 2 'only included packages count'
+  assert_contains "$CAPTURED_STDOUT" '1.7.0 -> 1.7.1 [patch]' 'summary shows patch'
+  run_capture "$CLI" apply --layer homebrew-formulae --exclude shellcheck --exclude bats --interactive --confirm <<< $'1\nAPPLY'
+  assert_eq "$CAPTURED_STATUS" 0 'review after exclusions'
+  assert_contains "$CAPTURED_STDERR" '[patch]' 'review shows change size'
+  assert_eq "$(grep -Ec 'shellcheck|bats' "$TEST_CALLS")" 0 'excluded targets never checked'
+  assert_eq "$(grep -c '^upgrade --formula jq$' "$TEST_CALLS")" 1 'included target upgraded once'
+}
+
+case_retry_failed() {
+  local latest
+  printf '%s\n' 'NPM_GLOBALS=one two three' > "$TEST_CONFIG"
+  mock_command npm <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MAC_MAINTENANCE_TEST_CALLS"
+case $1 in
+  list)
+    if [ -e "$MAC_MAINTENANCE_TEST_CALLS.done" ]; then echo '{"dependencies":{"two":{"version":"2.0.0"}}}'
+    else echo '{"dependencies":{"one":{"version":"1.0.0"},"two":{"version":"1.0.0"},"three":{"version":"0.4.1"}}}'; fi ;;
+  view) case $2 in one) echo '"1.0.0"' ;; two) echo '"2.0.0"' ;; three) echo '"0.5.1"' ;; esac ;;
+  install) [ -e "$MAC_MAINTENANCE_TEST_CALLS.ready" ] || exit 1
+    : > "$MAC_MAINTENANCE_TEST_CALLS.done" ;;
+esac
+MOCK
+  run_capture "$CLI" preview --layer npm-globals --retry-failed
+  assert_eq "$CAPTURED_STATUS" 64 'no result cannot expand to all targets'
+  run_capture "$CLI" apply --layer npm-globals --retry-failed --confirm
+  assert_eq "$CAPTURED_STATUS" 64 'retry requires interactive review'
+  run_capture "$CLI" preview --layer npm-globals --retry-failed --only two
+  assert_eq "$CAPTURED_STATUS" 64 'retry conflicts with selectors'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'invalid retries do no provider work'
+  run_capture "$CLI" apply --layer npm-globals --confirm
+  assert_eq "$CAPTURED_STATUS" 1 'two simulated provider failures'
+  latest="$TEST_STATE_DIR/results/npm-globals.json"
+  cp "$latest" "$CASE_ROOT/failed"
+  : > "$TEST_CALLS"
+  printf 'invalid' > "$latest"
+  run_capture "$CLI" preview --layer npm-globals --retry-failed
+  assert_eq "$CAPTURED_STATUS" 1 'malformed result blocks retry'
+  cp "$CASE_ROOT/failed" "$latest"
+  printf '%s\n' 'NPM_GLOBALS=one two' > "$TEST_CONFIG"
+  run_capture "$CLI" preview --layer npm-globals --retry-failed
+  assert_eq "$CAPTURED_STATUS" 64 'removed target blocks entire retry'
+  assert_eq "$(cat "$TEST_CALLS")" '' 'stale retry never reaches provider'
+  printf '%s\n' 'NPM_GLOBALS=one two three' > "$TEST_CONFIG"
+  run_capture "$CLI" preview --layer npm-globals --retry-failed --summary
+  assert_contains "$CAPTURED_STDOUT" '1.0.0 -> 2.0.0 [major]' 'major jump labeled'
+  assert_contains "$CAPTURED_STDOUT" '0.4.1 -> 0.5.1 [minor]' 'minor jump labeled'
+  : > "$TEST_CALLS.ready"
+  run_capture "$CLI" apply --layer npm-globals --retry-failed --interactive --confirm </dev/null
+  assert_eq "$(cat "$latest")" "$(cat "$CASE_ROOT/failed")" 'cancel preserves failed result'
+  run_capture "$CLI" apply --layer npm-globals --retry-failed --interactive --confirm <<< $'1\nAPPLY'
+  assert_eq "$CAPTURED_STATUS" 0 'retry succeeds after fresh confirmation'
+  assert_eq "$(grep -Ec ' one($| )' "$TEST_CALLS")" 0 'successful targets never retried'
+  assert_eq "$(grep '^install' "$TEST_CALLS")" 'install -g two@2.0.0' 'only approved failure retried'
+  run_capture "$CLI" preview --layer npm-globals --retry-failed
+  assert_eq "$CAPTURED_STATUS" 64 'successful latest result supersedes older failures'
+}
+
 case_interactive_apply() {
   write_formula_config
   mock_brew_for_jq
@@ -2152,6 +2226,8 @@ case_public_ci_isolated() {
   fi
 }
 
+run_case 'exclusions' case_exclusions
+run_case 'retry failed' case_retry_failed
 run_case 'interactive apply' case_interactive_apply
 run_case 'review drift' case_review_drift
 run_case 'bounded history' case_history
