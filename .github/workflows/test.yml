@@ -29,7 +29,7 @@ jobs:
         run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

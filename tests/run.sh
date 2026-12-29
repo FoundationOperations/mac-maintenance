@@ -63,6 +63,12 @@ case_preview_never_apply() {
   mock_brew_for_jq
   run_capture "$CLI" preview --layer homebrew-formulae
   assert_eq "$CAPTURED_STATUS" 0 'preview exits zero'
+  if jq -e '.mode == "preview" and .status == "ok" and
+      .items == [{"name":"jq","installed":"1.7.0","available":"1.7.1","status":"outdated"}]' "$TEST_STDOUT" >/dev/null; then
+    pass 'preview reports outdated formula even when layer succeeds'
+  else
+    fail 'preview reports outdated formula even when layer succeeds'
+  fi
   if grep -q 'upgrade --formula' "$TEST_CALLS"; then
     fail 'preview never invokes apply command'
   else
@@ -1609,7 +1615,7 @@ MOCK
 case_public_ci_isolated() {
   assert_file_exists "$WORKFLOW" 'public CI workflow exists'
   if grep -q 'ubuntu-latest' "$WORKFLOW"; then pass 'CI uses GitHub-hosted Ubuntu'; else fail 'CI uses GitHub-hosted Ubuntu'; fi
-  if grep -q 'macos-14' "$WORKFLOW"; then pass 'CI uses GitHub-hosted macOS 14'; else fail 'CI uses GitHub-hosted macOS 14'; fi
+  if grep -q 'macos-15' "$WORKFLOW"; then pass 'CI uses GitHub-hosted macOS 15'; else fail 'CI uses GitHub-hosted macOS 15'; fi
   if grep -Eqi 'self-hosted|secrets\.' "$WORKFLOW"; then fail 'CI contains no self-hosted runner or production secret reference'; else pass 'CI contains no self-hosted runner or production secret reference'; fi
   if grep -Eq 'uses:[[:space:]]+[^[:space:]]+@v[0-9]+' "$WORKFLOW"; then fail 'CI actions are pinned to immutable commits'; else pass 'CI actions are pinned to immutable commits'; fi
   if grep -Eq '(^|[[:space:]])sudo([[:space:]]|$)' "$WORKFLOW"; then fail 'CI uses no elevated commands'; else pass 'CI uses no elevated commands'; fi

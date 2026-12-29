@@ -4,8 +4,8 @@
 
 This repository is a small, source-installed toolkit maintained on a
 best-effort basis. The v1 supported workstation target is macOS 14 Sonoma with
-the system Bash 3.2. Older and newer macOS releases are unverified and
-unsupported. CI also exercises an Ubuntu shell-test environment.
+the system Bash 3.2. Other macOS releases are outside the support
+scope. CI runs hermetic shell tests on macOS 15 and Ubuntu.
 
 Only the latest released version is supported. Security reports take priority;
 feature requests and compatibility work are accepted when they preserve the
