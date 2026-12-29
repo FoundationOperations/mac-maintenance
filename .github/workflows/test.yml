@@ -31,9 +31,15 @@ jobs:
         run: shellcheck bin/mac-maintenance install.sh uninstall.sh lib/common.sh lib/mac-maintenance.d/*.sh tests/run.sh tests/lib/harness.sh
 
   macos:
+    # Branch protection requires the original macos check name.
+    name: ${{ matrix.check }}
     strategy:
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - os: macos-15
+            check: macos
+          - os: macos-26
+            check: macos-26
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source

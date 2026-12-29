@@ -1746,6 +1746,7 @@ MOCK
 case_public_ci_isolated() {
   assert_file_exists "$WORKFLOW" 'public CI workflow exists'
   if grep -q 'ubuntu-latest' "$WORKFLOW"; then pass 'CI uses GitHub-hosted Ubuntu'; else fail 'CI uses GitHub-hosted Ubuntu'; fi
+  if grep -Eq '^[[:space:]]+check: macos$' "$WORKFLOW"; then pass 'CI preserves required macos check name'; else fail 'CI preserves required macos check name'; fi
   if grep -q 'macos-26' "$WORKFLOW" && grep -q 'arm64' "$WORKFLOW"; then pass 'CI checks native Apple Silicon'; else fail 'CI checks native Apple Silicon'; fi
   if grep -q 'macos-15' "$WORKFLOW"; then pass 'CI uses GitHub-hosted macOS 15'; else fail 'CI uses GitHub-hosted macOS 15'; fi
   if grep -Eqi 'self-hosted|secrets\.' "$WORKFLOW"; then fail 'CI contains no self-hosted runner or production secret reference'; else pass 'CI contains no self-hosted runner or production secret reference'; fi
