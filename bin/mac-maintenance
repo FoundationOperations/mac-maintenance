@@ -20,16 +20,19 @@ fi
 STATE_DIR=${MAC_MAINTENANCE_STATE_DIR:-$HOME/Library/Application Support/mac-maintenance}
 SELECTED_PREFIX=${MAC_MAINTENANCE_INSTALL_PREFIX:-$INSTALL_PREFIX}
 LAUNCH_AGENTS_DIR=${MAC_MAINTENANCE_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}
-CONFIG_EXPLICIT=0
+EXAMPLE_FILE="$TOOL_ROOT/config/example.conf"
 if [ -n "${MAC_MAINTENANCE_CONFIG:-}" ]; then
   CONFIG_FILE=$MAC_MAINTENANCE_CONFIG
-  [ -f "$CONFIG_FILE" ] && CONFIG_EXPLICIT=1
-elif [ -f "$SELECTED_PREFIX/etc/mac-maintenance.conf" ]; then
+  CONFIG_SOURCE=environment
+elif [ -e "$SELECTED_PREFIX/etc/mac-maintenance.conf" ] || [ -L "$SELECTED_PREFIX/etc/mac-maintenance.conf" ]; then
   CONFIG_FILE="$SELECTED_PREFIX/etc/mac-maintenance.conf"
-  CONFIG_EXPLICIT=1
+  CONFIG_SOURCE=prefix
 else
-  CONFIG_FILE="$TOOL_ROOT/config/example.conf"
+  CONFIG_FILE=$EXAMPLE_FILE
+  CONFIG_SOURCE=example
 fi
+if [ "$CONFIG_FILE" -ef "$EXAMPLE_FILE" ]; then CONFIG_SOURCE=example; fi
+CONFIG_PLAN=''
 LOCK_DIR=${MAC_MAINTENANCE_LOCK_DIR:-${TMPDIR:-/tmp}/mac-maintenance.$(id -u).lock}
 LOCK_HELD=0
 LOCK_IDENTITY=''
@@ -43,6 +46,7 @@ print_usage() {
   cat <<'USAGE'
 Usage:
   mac-maintenance doctor
+  mac-maintenance config [--json|--example]
   mac-maintenance preview [--layer NAME] [--summary] [--check]
   mac-maintenance apply --layer NAME --confirm
   mac-maintenance install-schedule [--preview|--confirm]
@@ -55,6 +59,7 @@ show_help() {
   cat <<'HELP'
 
 With no command, preview all layers as JSON. Preview never installs updates.
+  config      Validate and list targets offline. --example prints a starter file.
   --summary   Show package versions and totals as text instead of JSON.
   --check     Exit 0 for no updates, 2 for outdated, 3 for unavailable metadata
               or unsupported versions (takes precedence). Missing packages are skipped.
@@ -64,6 +69,35 @@ HELP
   mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" || return 1
   awk -F "$(printf '\t')" '{printf "  %-19s%s\n", $1, $2}' "$MM_LAYER_CATALOG" || return 1
   printf '\n%s\n' 'Example: mac-maintenance preview --summary --layer homebrew-formulae'
+}
+
+load_config() {
+  mm_validate_layer_catalog "$MM_LAYER_CATALOG" "$TOOL_ROOT/lib/mac-maintenance.d" ||
+    { printf '%s\n' 'mac-maintenance: invalid or missing layer catalog' >&2; return 1; }
+  CONFIG_PLAN=$(mm_config_plan "$CONFIG_FILE" "$CONFIG_SOURCE") || return $?
+}
+
+inspect_config() {
+  load_config || return $?
+  if [ "$1" = --json ]; then
+    printf '%s\n' "$CONFIG_PLAN"
+    return
+  fi
+  case $CONFIG_SOURCE in
+    example) printf '%s\n' 'Source: bundled example (preview only)' ;;
+    environment) printf '%s\n' 'Source: MAC_MAINTENANCE_CONFIG' ;;
+    prefix) printf '%s\n' 'Source: installed prefix (etc/mac-maintenance.conf)' ;;
+  esac
+  jq -r '
+    "Offline · \(.total) " + (if .total == 1 then "target" else "targets" end),
+    "",
+    (.layers[] | "  " + (.layer + (" " * ([2, 20 - (.layer | length)] | max))) +
+      .key + "=" + (.targets | join(" "))),
+    "",
+    (if .source == "example" then "Set MAC_MAINTENANCE_CONFIG to your own file to customize these targets."
+     elif .total == 0 then "Add package names to a key above to enable checks."
+     else "Next: mac-maintenance preview --summary" end)
+  ' <<< "$CONFIG_PLAN"
 }
 
 # Do not run optional package managers or load configuration during diagnosis.
@@ -221,7 +255,7 @@ run_layer() {
   local file
   local runtime_parent
   local runtime_dir
-  local output_file
+  local output_file snapshot
   local layer_status
   local monitor_was_enabled=0
   if [ -n "${TMPDIR+x}" ]; then
@@ -264,9 +298,21 @@ run_layer() {
     cleanup_active_runtime
     return 1
   }
+  # Each worker sees only its own validated targets, even if the user edits
+  # the original configuration between layers.
+  snapshot=$(mm_secure_temp_file "$runtime_dir" targets) || {
+    cleanup_active_runtime
+    return 1
+  }
+  jq -er --arg layer "$layer" '
+    .layers[] | select(.layer == $layer) | .key + "=" + (.targets | join(" "))
+  ' <<< "$CONFIG_PLAN" > "$snapshot" || {
+    cleanup_active_runtime
+    return 1
+  }
   case $- in *m*) monitor_was_enabled=1 ;; esac
   set -m
-  MAC_MAINTENANCE_CONFIG=$CONFIG_FILE \
+  MAC_MAINTENANCE_CONFIG=$snapshot \
   TMPDIR="$runtime_dir/provider-tmp" \
   NODE_COMPILE_CACHE="$runtime_dir/node-compile-cache" \
   NPM_CONFIG_CACHE="$runtime_dir/npm-cache" \
@@ -303,7 +349,7 @@ render_preview() {
   local results=$1
   local check_status
   if [ "$PREVIEW_SUMMARY" = 1 ]; then
-    if [ "$CONFIG_EXPLICIT" = 0 ]; then
+    if [ "$CONFIG_SOURCE" = example ]; then
       printf '%s\n' 'Using bundled example targets (preview only).'
     fi
     printf '%s\n' "$results" | jq -sr '
@@ -705,7 +751,7 @@ case $COMMAND in
     show_help
     exit $?
     ;;
-  doctor|preview|apply|install-schedule|uninstall)
+  config|doctor|preview|apply|install-schedule|uninstall)
     if [ $# -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
       show_help
       exit $?
@@ -714,6 +760,14 @@ case $COMMAND in
 esac
 
 case $COMMAND in
+  config)
+    [ $# -le 1 ] || usage
+    case ${1:-} in
+      --example) cat "$EXAMPLE_FILE" ;;
+      ''|--json) inspect_config "${1:-}" ;;
+      *) usage ;;
+    esac
+    ;;
   doctor)
     [ $# -eq 0 ] || usage
     doctor
@@ -743,9 +797,7 @@ case $COMMAND in
       esac
     done
     [ -z "$PREVIEW_LAYER" ] || validate_layer "$PREVIEW_LAYER"
-    if [ "$PREVIEW_CHECK" = 1 ] || [ "$PREVIEW_SUMMARY" = 1 ]; then
-      [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ] || mm_die_usage 'preview requires a readable configuration file for --summary or --check'
-    fi
+    load_config || exit $?
     acquire_lock
     preview_layers "$PREVIEW_LAYER"
     ;;
@@ -755,8 +807,7 @@ case $COMMAND in
     while [ $# -gt 0 ]; do
       case $1 in
         --layer)
-          [ $# -ge 2 ] || usage
-          [ -z "$APPLY_LAYER" ] || usage
+          [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$APPLY_LAYER" ] || usage
           APPLY_LAYER=$2
           shift 2
           ;;
@@ -771,9 +822,10 @@ case $COMMAND in
     [ -n "$APPLY_LAYER" ] || usage
     validate_layer "$APPLY_LAYER"
     [ "$APPLY_CONFIRMED" = 1 ] || usage
-    [ "$CONFIG_EXPLICIT" = 1 ] || mm_die_usage 'apply requires an explicit existing configuration file'
-    APPLY_TARGETS=$(mm_targets_for_layer "$APPLY_LAYER" "$CONFIG_FILE") || exit $?
-    [ -n "$APPLY_TARGETS" ] || mm_die_usage "no explicit targets configured for $APPLY_LAYER"
+    [ "$CONFIG_SOURCE" != example ] || mm_die_usage 'apply requires an explicit existing configuration file'
+    load_config || exit $?
+    jq -e --arg layer "$APPLY_LAYER" 'any(.layers[]; .layer == $layer and (.targets | length > 0))' \
+      <<< "$CONFIG_PLAN" >/dev/null || mm_die_usage "no explicit targets configured for $APPLY_LAYER"
     acquire_lock
     validate_apply_result_path "$APPLY_LAYER"
     run_layer "$APPLY_LAYER" apply || exit $?

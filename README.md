@@ -10,12 +10,42 @@ pass. Only named packages are checked. With no configuration, preview uses
 [example targets](config/example.conf). Applying changes requires your own
 configuration, one layer, and explicit confirmation.
 
+## Start offline
+
+Run these from the checkout with `jq` on your PATH. They work offline.
+After installation, use `mac-maintenance` in place of `bin/mac-maintenance`.
+
+```bash
+bin/mac-maintenance doctor          # Check the runtime and tools on PATH
+bin/mac-maintenance config          # Inspect the active targets
+bin/mac-maintenance config --json   # Read the same plan from a script
+bin/mac-maintenance config --example
+```
+
+Without a custom file, `config` shows the bundled preview targets.
+
+```text
+Source: bundled example (preview only)
+Offline · 4 targets
+
+  homebrew-formulae   FORMULAE=jq shellcheck
+  homebrew-casks      CASKS=
+  npm-globals         NPM_GLOBALS=prettier
+  uv-tools            UV_TOOLS=ruff
+
+Set MAC_MAINTENANCE_CONFIG to your own file to customize these targets.
+```
+
+The JSON report includes `source` (`environment`, `prefix`, or `example`),
+`total`, and a `layers` array with each layer name, configuration key and
+targets. It omits local paths. The report contains package names, so check
+it before sharing. `config --example` always prints the starter file to
+standard output, even when the active configuration needs repair.
+
 ## First preview
 
-From a checkout, run `bin/mac-maintenance --help` to see the layers and their
-configuration keys without contacting any package manager. For a single check,
-create a text file named `maintenance.conf` containing `FORMULAE=jq`, then run
-the command below. This example uses fictional versions from the
+Create a text file named `maintenance.conf` containing `FORMULAE=jq`, then
+run the command below. This example uses fictional versions from the
 [test harness](tests/run.sh).
 
 ```console
@@ -61,9 +91,9 @@ checking the bundled example.
 | 64 | Invalid arguments, invalid targets, or a missing or unreadable configuration file. |
 | 75 | Another process holds the lock. |
 
-Treat other nonzero exits as execution failures. Both new options require a
-readable regular configuration file. Neither adds provider requests or saves a
-report. To try the fixture without contacting a package manager, run
+Treat other nonzero exits as execution failures. All previews require a
+readable regular configuration file. The two flags add no provider requests
+and save no report. To try the fixture without contacting a package manager, run
 `/bin/bash tests/run.sh`.
 
 ## Safety contract
@@ -173,9 +203,33 @@ NPM_GLOBALS=prettier
 UV_TOOLS=ruff
 ```
 
-The repository's [`config/example.conf`](config/example.conf) contains the same
-publication-safe example. It is a preview example, not apply authorization.
-Shell expressions and wildcards are rejected rather than evaluated.
+### How configuration is selected
+
+1. A nonempty `MAC_MAINTENANCE_CONFIG` selects that file.
+2. Otherwise, the CLI looks for `etc/mac-maintenance.conf` under the prefix.
+3. If neither is configured, the [bundled example](config/example.conf)
+   provides preview targets. It cannot authorize apply, even through a symlink.
+
+A missing explicit file or an unreadable selected file stops the command.
+Use `MAC_MAINTENANCE_CONFIG=./maintenance.conf bin/mac-maintenance config`
+to validate edits without contacting providers or taking the run lock.
+
+### Configuration rules
+
+- Use one `KEY=value` line per key. Keys can be omitted or empty. Separate
+  targets with spaces or tabs. Blank lines and whole-line `#` comments are OK.
+- Homebrew names can include versions (`node@22`) or a full tap path
+  (`owner/tap/tool`). npm accepts package names and `@scope/name`. Use a
+  distribution name such as `ruff` for uv. Omit npm versions, URLs, repository
+  shortcuts, paths, wildcards, quotes and shell expressions.
+- **Compatibility change** — Unknown or repeated keys, malformed assignments,
+  invalid targets and repeated names within a key now exit 64 with a line
+  number. Previously some mistakes were ignored or the last value won.
+  Fix the file even when the offending key is outside the selected layer.
+- Each preview or apply validates the whole file before contacting providers.
+  The CLI writes only the selected layer’s normalized targets into its private
+  temporary directory, removed with the other layer files. Edits during the
+  run take effect on the next invocation.
 
 ## Use
 
