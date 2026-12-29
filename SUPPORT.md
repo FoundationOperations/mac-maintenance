@@ -5,7 +5,9 @@
 This repository is a small, source-installed toolkit maintained on a
 best-effort basis. The v1 supported workstation target is macOS 14 Sonoma with
 the system Bash 3.2. Other macOS releases are outside the support
-scope. CI runs hermetic shell tests on macOS 15 and Ubuntu.
+scope. CI runs hermetic shell tests on macOS 15 and 26 arm64 and Ubuntu.
+Use `mac-maintenance doctor` to check native execution and tool availability
+on Apple Silicon. See the [runtime inventory](README.md#requirements-and-support-boundary).
 
 Only the latest released version is supported. Security reports take priority;
 feature requests and compatibility work are accepted when they preserve the
